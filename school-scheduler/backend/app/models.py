@@ -24,6 +24,10 @@ class Subject(BaseModel):
     link_group_id: Optional[str] = None
     preferred_room_ids: List[str] = Field(default_factory=list)
     room_requirement_mode: Literal["always", "once_per_week"] = "always"
+    # None = auto (Norsk vg3 by name); True/False overrides.
+    prefer_double_lesson: Optional[bool] = None
+    # Allows one single-week lesson even for even hours, e.g. 6x45 as 7x45 + 5x45.
+    allow_uneven_weeks: bool = False
 
 
 class Teacher(BaseModel):
@@ -108,22 +112,6 @@ class SportsHall(BaseModel):
     allowed_subject_ids: List[str] = Field(default_factory=list)
 
 
-class ScheduleRequest(BaseModel):
-    subjects: List[Subject]
-    teachers: List[Teacher]
-    classes: List[Class]
-    timeslots: List[Timeslot]
-    blocks: List[Block] = Field(default_factory=list)
-    meetings: List[Meeting] = Field(default_factory=list)
-    rooms: List[Room] = Field(default_factory=list)
-    sports_halls: List[SportsHall] = Field(default_factory=list)
-    alternating_weeks_enabled: bool = False
-    alternate_non_block_subjects: bool = False
-    solver_engine: Literal["staged", "cp_sat_experimental"] = "cp_sat_experimental"
-    solver_timeout_seconds: int = Field(default=90, ge=5, le=600)
-    solver_num_seeds: int = Field(default=8, ge=1, le=32)
-
-
 class ScheduledItem(BaseModel):
     subject_id: str
     subject_name: str
@@ -139,6 +127,24 @@ class ScheduledItem(BaseModel):
     room_id: Optional[str] = None
 
 
+class ScheduleRequest(BaseModel):
+    subjects: List[Subject]
+    teachers: List[Teacher]
+    classes: List[Class]
+    timeslots: List[Timeslot]
+    blocks: List[Block] = Field(default_factory=list)
+    meetings: List[Meeting] = Field(default_factory=list)
+    rooms: List[Room] = Field(default_factory=list)
+    sports_halls: List[SportsHall] = Field(default_factory=list)
+    alternating_weeks_enabled: bool = False
+    alternate_non_block_subjects: bool = False
+    solver_engine: Literal["staged", "cp_sat_experimental", "cp_sat_v2"] = "cp_sat_v2"
+    solver_timeout_seconds: int = Field(default=90, ge=5, le=3600)
+    solver_num_seeds: int = Field(default=8, ge=1, le=32)
+    # Previous result used as a starting point ("keep searching").
+    warm_start_schedule: List[ScheduledItem] = Field(default_factory=list)
+
+
 class ScheduleResponse(BaseModel):
     status: str
     message: str
@@ -146,3 +152,37 @@ class ScheduleResponse(BaseModel):
     metadata: Dict[str, float] = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
     cautions: List[str] = Field(default_factory=list)
+
+
+class TeacherSwap(BaseModel):
+    """Subject A gets subject B's teachers and vice versa."""
+
+    subject_a_id: str
+    subject_b_id: str
+    subject_name: str
+    class_a_ids: List[str]
+    class_b_ids: List[str]
+    teachers_a: List[str]
+    teachers_b: List[str]
+    hours_a: int
+    hours_b: int
+
+
+class TeacherSwapSuggestion(BaseModel):
+    swaps: List[TeacherSwap]
+    missing_units: int
+    gained_units: int
+    tail_lessons: int
+    excluded_slot_lessons: int
+    proven: bool
+
+
+class TeacherSwapResponse(BaseModel):
+    status: Literal["suggestions", "no_help", "nothing_missing", "no_candidates", "failed"]
+    message: str
+    baseline_missing_units: int = 0
+    # Fewest missing units possible with any swaps (None if not proven).
+    best_possible_missing_units: Optional[int] = None
+    suggestions: List[TeacherSwapSuggestion] = Field(default_factory=list)
+    tested: int = 0
+    seconds: float = 0.0

@@ -1,13 +1,19 @@
 import os
-from fastapi import FastAPI, HTTPException
+import re
+from typing import Optional
+
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 
-from .models import ScheduleRequest, ScheduleResponse
+from . import progress
+from .models import ScheduleRequest, ScheduleResponse, TeacherSwapResponse
 from .solver import generate_schedule
+from .swaps import suggest_teacher_swaps
 
 
 LAST_REQUEST_PATH = Path(__file__).resolve().parents[1] / "last_generate_request.json"
+PROGRESS_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 app = FastAPI(title="School Scheduler API", version="0.1.0")
 
@@ -18,7 +24,14 @@ _default_origins = [
     "http://127.0.0.1:3001",
 ]
 _env_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
-_allowed_origins = list(dict.fromkeys(_default_origins + _env_origins))
+# Optional file with one origin per line, e.g. the deployed site that should use this PC's solver.
+_origins_file = Path(__file__).resolve().parents[1] / "cors_origins.txt"
+_file_origins = (
+    [line.strip().rstrip("/") for line in _origins_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if _origins_file.exists()
+    else []
+)
+_allowed_origins = list(dict.fromkeys(_default_origins + _env_origins + _file_origins))
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,13 +42,29 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def allow_private_network_access(request, call_next):
+    # Lets Chrome/Edge call this local server from an https site (Private Network Access preflight).
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.post("/generate-schedule", response_model=ScheduleResponse)
-def generate_schedule_endpoint(payload: ScheduleRequest) -> ScheduleResponse:
+def generate_schedule_endpoint(
+    payload: ScheduleRequest,
+    x_progress_id: Optional[str] = Header(default=None),
+) -> ScheduleResponse:
+    progress_key = x_progress_id if x_progress_id and PROGRESS_KEY_PATTERN.match(x_progress_id) else None
+    if progress_key:
+        progress.start(progress_key)
+    token = progress.current_key.set(progress_key)
     try:
         try:
             payload_json = ""
@@ -72,5 +101,24 @@ def generate_schedule_endpoint(payload: ScheduleRequest) -> ScheduleResponse:
             counts,
         )
         return response
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        progress.report(progress_key, done=True)
+        progress.current_key.reset(token)
+
+
+@app.get("/generate-progress/{key}")
+def generate_progress_endpoint(key: str) -> dict:
+    run = progress.get(key) if PROGRESS_KEY_PATTERN.match(key) else None
+    if run is None:
+        raise HTTPException(status_code=404, detail="Ukjent kjøring")
+    return run
+
+
+@app.post("/suggest-teacher-swaps", response_model=TeacherSwapResponse)
+def suggest_teacher_swaps_endpoint(payload: ScheduleRequest) -> TeacherSwapResponse:
+    try:
+        return suggest_teacher_swaps(payload)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

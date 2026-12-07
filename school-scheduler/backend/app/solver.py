@@ -446,7 +446,7 @@ def _assign_rooms_to_schedule(
 
     once_mode_satisfied: Dict[Tuple[str, str, str], bool] = defaultdict(bool)
     once_preferred_grants: Dict[Tuple[str, str, str], int] = defaultdict(int)
-    room_usage: Dict[Tuple[str, str | None], Set[str]] = defaultdict(set)
+    timeslots_by_id_for_rooms = {t.id: t for t in data.timeslots}
     subject_room_usage_any: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     subject_room_usage_by_week: Dict[Tuple[str, str], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     subject_slot_room_by_week: Dict[Tuple[str, str, str], str] = {}
@@ -544,6 +544,22 @@ def _assign_rooms_to_schedule(
 
     ordered_slot_keys = sorted(items_by_slot.keys(), key=lambda key: (key[1] or "base", key[0]))
 
+    def _item_span_minutes(item: ScheduledItem) -> Tuple[int, int]:
+        start = _to_minutes(item.start_time)
+        end = _to_minutes(item.end_time)
+        if start is not None and end is not None and end > start:
+            return start, end
+        slot = timeslots_by_id_for_rooms.get(item.timeslot_id)
+        return _timeslot_bounds_minutes(slot) if slot else (0, 0)
+
+    # Rooms are booked by real time, so overlapping lessons in different slot ids cannot share a room.
+    room_spans: Dict[Tuple[str | None, str], List[Tuple[Tuple[int, int], str]]] = defaultdict(list)
+    for preset_item in schedule_items:
+        if preset_item.room_id:
+            room_spans[(preset_item.week_type, (preset_item.day or "").lower())].append(
+                (_item_span_minutes(preset_item), preset_item.room_id)
+            )
+
     for (timeslot_id, week_type) in ordered_slot_keys:
         items = items_by_slot[(timeslot_id, week_type)]
 
@@ -567,6 +583,10 @@ def _assign_rooms_to_schedule(
             if subject and subject.subject_type == "fellesfag" and item.class_ids:
                 has_base_room = item.class_ids[0] in class_to_base_room
 
+            # "Always" preferred rooms go first so other subjects can't take them.
+            if preferred_rooms and mode == "always":
+                return (-1, once_grant_count, item.subject_id)
+
             # Boost base-room subjects so class base-room stability wins more often.
             if has_base_room:
                 return (0, once_grant_count, item.subject_id)
@@ -589,7 +609,13 @@ def _assign_rooms_to_schedule(
             subject = subjects_by_id.get(item.subject_id)
             week_key = item.week_type or "base"
             subject_week_key = (item.subject_id, week_key)
-            used_rooms = room_usage[(timeslot_id, week_type)]
+            item_span_minutes = _item_span_minutes(item)
+            day_room_spans = room_spans[(week_type, (item.day or "").lower())]
+            used_rooms = {
+                room
+                for other_span, room in day_room_spans
+                if other_span[0] < item_span_minutes[1] and item_span_minutes[0] < other_span[1]
+            }
             is_sports_only = item.subject_id in sports_only_subject_ids
 
             preferred_rooms, mode = _room_policy_for_item(item, subject)
@@ -598,7 +624,7 @@ def _assign_rooms_to_schedule(
             else:
                 preferred_rooms = [room_id for room_id in preferred_rooms if room_id not in sports_hall_ids]
 
-            assigned_room_id: str | None = None
+            assigned_room_id: str | None = item.room_id or None
             available_preferred = [room_id for room_id in preferred_rooms if room_id not in used_rooms]
             available_any = [room_id for room_id in room_ids_ordered if room_id not in used_rooms]
             # Sports-only subjects must use sports hall rooms exclusively; all other
@@ -625,7 +651,9 @@ def _assign_rooms_to_schedule(
                 first_class_id = item.class_ids[0]
                 base_room_id = class_to_base_room.get(first_class_id)
 
-            if preferred_rooms and mode == "always":
+            if assigned_room_id:
+                pass
+            elif preferred_rooms and mode == "always":
                 if available_preferred:
                     assigned_room_id = _pick_with_consistency(
                         available_preferred,
@@ -740,7 +768,8 @@ def _assign_rooms_to_schedule(
                     )
 
             if assigned_room_id:
-                used_rooms.add(assigned_room_id)
+                if not item.room_id:
+                    day_room_spans.append((item_span_minutes, assigned_room_id))
                 subject_room_usage_any[item.subject_id][assigned_room_id] += 1
                 subject_room_usage_by_week[(item.subject_id, week_key)][assigned_room_id] += 1
                 subject_slot_room_by_week[(item.subject_id, item.timeslot_id, week_key)] = assigned_room_id
@@ -890,10 +919,13 @@ def _assign_rooms_to_schedule(
                     for slot_idx in slot_indexes
                     if slot_idx != occupant_idx and result_items[slot_idx].room_id
                 }
+                occupant_is_sports = occupant_item.subject_id in sports_only_subject_ids
                 available_for_occupant = [
                     room_id
                     for room_id in room_ids_ordered
-                    if room_id not in used_without_occupant and room_id != preferred_room_id
+                    if room_id not in used_without_occupant
+                    and room_id != preferred_room_id
+                    and (room_id in sports_hall_ids) == occupant_is_sports
                 ]
                 if not available_for_occupant:
                     continue
@@ -1042,10 +1074,13 @@ def _assign_rooms_to_schedule(
                     for slot_idx in slot_indexes
                     if slot_idx != occupant_idx and result_items[slot_idx].room_id
                 }
+                occupant_is_sports = occupant_item.subject_id in sports_only_subject_ids
                 available_for_occupant = [
                     room_id
                     for room_id in room_ids_ordered
-                    if room_id not in used_without_occupant and room_id != preferred_room_id
+                    if room_id not in used_without_occupant
+                    and room_id != preferred_room_id
+                    and (room_id in sports_hall_ids) == occupant_is_sports
                 ]
                 if not available_for_occupant:
                     continue
@@ -6456,6 +6491,12 @@ def _generate_schedule_cp_sat_experimental(
 
 
 def generate_schedule(data: ScheduleRequest) -> ScheduleResponse:
+    if getattr(data, "solver_engine", "cp_sat_v2") == "cp_sat_v2":
+        # Imported lazily: engine.py imports helpers from this module.
+        from .engine import generate_schedule_v2
+
+        return generate_schedule_v2(data)
+
     _solver_log(f"[RUN] generate_schedule called with alternating_weeks_enabled={data.alternating_weeks_enabled}", reset=True)
     solver_engine = getattr(data, "solver_engine", "cp_sat_experimental")
     solver_timeout_seconds = max(5, min(600, int(getattr(data, "solver_timeout_seconds", 90) or 90)))

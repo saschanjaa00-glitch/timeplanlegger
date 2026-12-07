@@ -26,6 +26,10 @@ type Subject = {
   allowed_block_ids?: string[];
   preferred_room_ids?: string[];
   room_requirement_mode?: "always" | "once_per_week";
+  // undefined = automatic (Norsk vg3); true/false overrides
+  prefer_double_lesson?: boolean;
+  // Even hours may be split unevenly over A/B weeks, e.g. 7x45 + 5x45 instead of 6x45 + 6x45
+  allow_uneven_weeks?: boolean;
 };
 
 type Teacher = {
@@ -159,6 +163,38 @@ type GenerateResponse = {
   diagnostics?: {
     missing_subjects?: MissingSubjectDiagnostic[];
   };
+};
+
+// Subject A gets subject B's teachers and vice versa.
+type TeacherSwap = {
+  subject_a_id: string;
+  subject_b_id: string;
+  subject_name: string;
+  class_a_ids: string[];
+  class_b_ids: string[];
+  teachers_a: string[];
+  teachers_b: string[];
+  hours_a: number;
+  hours_b: number;
+};
+
+type TeacherSwapSuggestion = {
+  swaps: TeacherSwap[];
+  missing_units: number;
+  gained_units: number;
+  tail_lessons: number;
+  excluded_slot_lessons: number;
+  proven: boolean;
+};
+
+type TeacherSwapResponse = {
+  status: "suggestions" | "no_help" | "nothing_missing" | "no_candidates" | "failed";
+  message: string;
+  baseline_missing_units: number;
+  best_possible_missing_units?: number | null;
+  suggestions: TeacherSwapSuggestion[];
+  tested: number;
+  seconds: number;
 };
 
 type MissingSubjectDiagnostic = {
@@ -676,30 +712,40 @@ type CompareEntity = {
   color: string;
 };
 
-const API_BASE_CANDIDATES: string[] = (() => {
-  // Runtime detection: if the page is served from localhost, always target the local backend.
-  const isLocalhost = typeof window !== "undefined"
+const LOCAL_SOLVER_STORAGE_KEY = "use_local_solver";
+const LOCAL_SOLVER_URLS = ["http://127.0.0.1:8000", "http://localhost:8000"];
+
+function isLocalPage(): boolean {
+  return typeof window !== "undefined"
     && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-  if (isLocalhost) return ["http://127.0.0.1:8000", "http://localhost:8000"];
-  // Deployed: use the configured backend URL (set NEXT_PUBLIC_BACKEND_URL in Vercel env vars).
+}
+
+function getApiBaseCandidates(): string[] {
+  // Served from localhost: always use the local backend.
+  if (isLocalPage()) return LOCAL_SOLVER_URLS;
+  // Deployed: the configured backend URL (NEXT_PUBLIC_BACKEND_URL), optionally preceded by this PC's solver.
   const envUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
-  if (envUrl) return [envUrl.replace(/\/$/, "")];
-  return [];
-})();
+  const remote = envUrl ? [envUrl.replace(/\/$/, "")] : [];
+  const useLocal = typeof window !== "undefined" && window.localStorage.getItem(LOCAL_SOLVER_STORAGE_KEY) === "1";
+  return useLocal ? [...LOCAL_SOLVER_URLS, ...remote] : remote;
+}
 
 async function postGenerateWithFallback(
   bodyStr: string,
   runId: number,
   requestTimeoutMs: number,
+  path = "/generate-schedule",
+  extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
   const errors: string[] = [];
   let timedOutBase: string | null = null;
+  const candidates = getApiBaseCandidates();
 
-  for (const base of API_BASE_CANDIDATES) {
+  for (const base of candidates) {
     const controller = new AbortController();
     const timeoutHandle = window.setTimeout(() => controller.abort(), Math.max(1000, requestTimeoutMs));
     try {
-      const response = await fetch(`${base}/generate-schedule?run=${Date.now()}`, {
+      const response = await fetch(`${base}${path}?run=${Date.now()}`, {
         method: "POST",
         cache: "no-store",
         headers: {
@@ -707,6 +753,7 @@ async function postGenerateWithFallback(
           "Cache-Control": "no-cache",
           "Pragma": "no-cache",
           "X-Run-Id": String(runId),
+          ...extraHeaders,
         },
         body: bodyStr,
         signal: controller.signal,
@@ -736,12 +783,61 @@ async function postGenerateWithFallback(
   }
 
   throw new Error(
-    `Could not reach backend API on ${API_BASE_CANDIDATES.join(" or ")} (run ${runId}). ` +
+    `Could not reach backend API on ${candidates.join(" or ")} (run ${runId}). ` +
       "Start backend-server og prøv igjen.",
   );
 }
 
 const dayOrder = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+type GenerationProgress = {
+  stage: string | null;
+  objective: number | null;
+  bound: number | null;
+  solutions: number;
+  done: boolean;
+};
+
+async function fetchGenerationProgress(key: string): Promise<GenerationProgress | null> {
+  for (const base of getApiBaseCandidates()) {
+    const controller = new AbortController();
+    const timeoutHandle = window.setTimeout(() => controller.abort(), 3000);
+    try {
+      const response = await fetch(`${base}/generate-progress/${encodeURIComponent(key)}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (response.ok) {
+        return (await response.json()) as GenerationProgress;
+      }
+    } catch {
+      // Try the next backend candidate.
+    } finally {
+      window.clearTimeout(timeoutHandle);
+    }
+  }
+  return null;
+}
+
+const SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+
+// 534000 -> "5,34 × 10⁵"
+function formatScore(value: number): string {
+  if (!Number.isFinite(value)) {
+    return "–";
+  }
+  if (Math.abs(value) < 1000) {
+    return Math.round(value).toLocaleString("nb-NO");
+  }
+  let exponent = Math.floor(Math.log10(Math.abs(value)));
+  let mantissa = Number((value / 10 ** exponent).toFixed(2));
+  if (Math.abs(mantissa) >= 10) {
+    exponent += 1;
+    mantissa /= 10;
+  }
+  const superscript = String(exponent).split("").map((digit) => SUPERSCRIPT_DIGITS[Number(digit)]).join("");
+  return `${mantissa.toFixed(2).replace(".", ",")} × 10${superscript}`;
+}
 const calendarDays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 const DAY_LABELS_NO: Record<string, string> = {
   Monday: "Mandag",
@@ -913,6 +1009,8 @@ function normalizeSubject(subject: Partial<Subject>): Subject {
     allowed_block_ids: Array.isArray(subject.allowed_block_ids) ? subject.allowed_block_ids : undefined,
     preferred_room_ids: Array.isArray(subject.preferred_room_ids) ? subject.preferred_room_ids.filter(Boolean) : [],
     room_requirement_mode: subject.room_requirement_mode === "once_per_week" ? "once_per_week" : "always",
+    prefer_double_lesson: typeof subject.prefer_double_lesson === "boolean" ? subject.prefer_double_lesson : undefined,
+    allow_uneven_weeks: subject.allow_uneven_weeks === true ? true : undefined,
   };
 }
 
@@ -1412,6 +1510,8 @@ export default function Home() {
   // unplacedStatusDetails and unplacedStatusSummary are computed via useMemo (see below, near teacherNameById)
   // Stores the lightweight generate response so the warning recomputes live on Rediger edits.
   const [lastGenerateResponse, setLastGenerateResponse] = useState<Omit<GenerateResponse, "schedule"> | null>(null);
+  const [teacherSwapResult, setTeacherSwapResult] = useState<TeacherSwapResponse | null>(null);
+  const [teacherSwapLoading, setTeacherSwapLoading] = useState(false);
   const [cautionsList, setCautionsList] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<{ message: string; onConfirm: () => void | Promise<void> } | null>(null);
@@ -1425,7 +1525,7 @@ export default function Home() {
 
   const [generationPopup, setGenerationPopup] = useState<{
     visible: boolean;
-    tone: "running" | "success" | "error";
+    tone: "running" | "success" | "partial" | "error";
     message: string;
     details: string;
     runId: number | null;
@@ -1436,6 +1536,7 @@ export default function Home() {
     details: "",
     runId: null,
   });
+  const [generationScoreText, setGenerationScoreText] = useState("");
   const [activeTab, setActiveTab] = useState<TabKey>("files");
   const [activeOverviewSubtab, setActiveOverviewSubtab] = useState<OverviewSubtab>("rooms");
   const enableAlternatingWeeks = true;
@@ -1443,8 +1544,13 @@ export default function Home() {
   const alternateNonBlockSubjects = true;
   const [solverTimeoutSeconds, setSolverTimeoutSeconds] = useState(120);
   const [solverTimeoutDraft, setSolverTimeoutDraft] = useState("");
-  const [solverNumSeeds, setSolverNumSeeds] = useState(8);
-  const [solverNumSeedsDraft, setSolverNumSeedsDraft] = useState("");
+  const [useLocalSolver, setUseLocalSolver] = useState(false);
+  const [isDeployedPage, setIsDeployedPage] = useState(false);
+
+  useEffect(() => {
+    setIsDeployedPage(!isLocalPage());
+    setUseLocalSolver(window.localStorage.getItem(LOCAL_SOLVER_STORAGE_KEY) === "1");
+  }, []);
 
   const [subjectForm, setSubjectForm] = useState({
     name: "",
@@ -1615,8 +1721,11 @@ export default function Home() {
   const [pendingAvdelingTeachers, setPendingAvdelingTeachers] = useState<{ id: string; name: string; avdeling: string }[]>([]);
   const jsonFileRef = useRef<HTMLInputElement>(null);
   const generationRunRef = useRef(0);
+  // Request body of the last generation; the teacher-swap search reuses it.
+  const lastGeneratePayloadRef = useRef<string | null>(null);
   const generationPopupAutoHideRef = useRef<number | null>(null);
   const generationProgressIntervalRef = useRef<number | null>(null);
+  const generationScoreIntervalRef = useRef<number | null>(null);
   const generationStartedAtRef = useRef<number | null>(null);
   const generationPhaseRef = useRef("");
 
@@ -1670,8 +1779,47 @@ export default function Home() {
     }, 1000);
   }
 
+  function clearGenerationScorePolling() {
+    if (generationScoreIntervalRef.current !== null) {
+      window.clearInterval(generationScoreIntervalRef.current);
+      generationScoreIntervalRef.current = null;
+    }
+    setGenerationScoreText("");
+  }
+
+  function startGenerationScorePolling(progressKey: string, baseStatus: string) {
+    clearGenerationScorePolling();
+    let previous: { stage: string | null; objective: number } | null = null;
+    const intervalId = window.setInterval(async () => {
+      const run = await fetchGenerationProgress(progressKey);
+      if (!run || generationScoreIntervalRef.current !== intervalId) {
+        return;
+      }
+      let text: string;
+      if (run.objective === null) {
+        text = "Score: venter på første løsning...";
+      } else {
+        const stageLabel = run.stage === "A" ? "fase A, plasserer timer" : "fase B, forbedrer";
+        let change = "";
+        if (previous && previous.stage === run.stage) {
+          const gained = previous.objective - run.objective;
+          change = gained > 0
+            ? ` · forbedret ${formatScore(gained)} siste 5 s`
+            : " · ingen forbedring siste 5 s";
+        } else if (previous) {
+          change = " · ny fase";
+        }
+        text = `Score ${formatScore(run.objective)} (lavere er bedre, ${stageLabel})${change}`;
+        previous = { stage: run.stage, objective: run.objective };
+      }
+      setGenerationScoreText(text);
+      setStatusText(`${baseStatus} ${text}`);
+    }, 5000);
+    generationScoreIntervalRef.current = intervalId;
+  }
+
   function openGenerationPopup(
-    tone: "running" | "success" | "error",
+    tone: "running" | "success" | "partial" | "error",
     message: string,
     runId: number,
     details: string = "",
@@ -1698,6 +1846,9 @@ export default function Home() {
     return () => {
       clearGenerationPopupAutoHide();
       clearGenerationProgressTicker();
+      if (generationScoreIntervalRef.current !== null) {
+        window.clearInterval(generationScoreIntervalRef.current);
+      }
     };
   }, []);
 
@@ -2161,7 +2312,8 @@ export default function Home() {
     }
 
     // Fire-and-forget: ping the backend on first load to wake it up (Render free tier).
-    const base = API_BASE_CANDIDATES[0];
+    const base = getApiBaseCandidates()[0];
+    if (!base) return;
     fetch(`${base}/health`, { method: "GET", cache: "no-store" }).catch(() => {/* ignore */});
   }, [isStorageHydrated]);
 
@@ -5137,11 +5289,9 @@ export default function Home() {
         const laerereSheet = wb.Sheets["Lærere"];
         const laerereRows = laerereSheet ? XLSX.utils.sheet_to_json<Record<string, unknown>>(laerereSheet) : [];
 
-        const normalizeTeacherKey = (name: string) => name.toLowerCase().trim();
-
         // Build name→teacher lookup (lowercased)
         const byName = new Map<string, Teacher>();
-        for (const t of teachers) byName.set(normalizeTeacherKey(t.name), t);
+        for (const t of teachers) byName.set(t.name.toLowerCase().trim(), t);
 
         // Process Lærere sheet: new teachers + avdeling updates
         const addedTeachers: Teacher[] = [];
@@ -5150,8 +5300,8 @@ export default function Home() {
           const name = String(row["Navn"] ?? "").trim();
           const avd = String(row["Avdeling"] ?? "").trim();
           if (!name) continue;
-          if (avd) avdelingUpdates.set(normalizeTeacherKey(name), avd);
-          if (!byName.has(normalizeTeacherKey(name))) {
+          if (avd) avdelingUpdates.set(name.toLowerCase(), avd);
+          if (!byName.has(name.toLowerCase())) {
             const id = makeUniqueId(`teacher_${toSlug(name) || "item"}`, [
               ...teachers.map((t) => t.id),
               ...addedTeachers.map((t) => t.id),
@@ -5162,22 +5312,21 @@ export default function Home() {
               workload_percent: 100, preferred_room_ids: [], room_requirement_mode: "always",
             };
             addedTeachers.push(nt);
-            byName.set(normalizeTeacherKey(name), nt);
+            byName.set(name.toLowerCase(), nt);
           }
         }
 
         // Apply avdeling updates to existing teachers
         const allTeachers: Teacher[] = [...teachers.map((t) => {
-          const upd = avdelingUpdates.get(normalizeTeacherKey(t.name));
+          const upd = avdelingUpdates.get(t.name.toLowerCase().trim());
           return upd ? { ...t, avdeling: upd } : t;
         }), ...addedTeachers];
 
         // Helper: resolve teacher by name from combined list
-        const resolveTeacher = (name: string): Teacher | undefined => byName.get(normalizeTeacherKey(name));
+        const resolveTeacher = (name: string): Teacher | undefined => byName.get(name.toLowerCase().trim());
 
         // Group Stillingsplan rows by Fag-ID: collect all teacher names + avdeling per subject
         const teacherNamesById = new Map<string, { hoved: string[]; sam: string[]; avdeling: string }>();
-        const avdelingByTeacherName = new Map<string, string>();
         for (const row of spRows) {
           const fagId = String(row["Fag-ID"] ?? "").trim();
           if (!fagId) continue;
@@ -5189,20 +5338,6 @@ export default function Home() {
           if (h) entry.hoved.push(h);
           if (s) s.split(",").map((n) => n.trim()).filter(Boolean).forEach((n) => entry.sam.push(n));
           if (avd && !entry.avdeling) entry.avdeling = avd;
-          if (h && avd && !avdelingByTeacherName.has(normalizeTeacherKey(h))) {
-            avdelingByTeacherName.set(normalizeTeacherKey(h), avd);
-          }
-          if (s && avd) {
-            s.split(",")
-              .map((n) => n.trim())
-              .filter(Boolean)
-              .forEach((n) => {
-                const key = normalizeTeacherKey(n);
-                if (!avdelingByTeacherName.has(key)) {
-                  avdelingByTeacherName.set(key, avd);
-                }
-              });
-          }
         }
 
         // Build map: subject name (lowercased) → avdeling from any row in the sheet
@@ -5213,90 +5348,26 @@ export default function Home() {
           if (fagName && avd) avdelingBySubjectName.set(fagName.toLowerCase(), avd);
         }
 
-        const resolveTeacherIdsForSubject = (
-          subjectId: string,
-          resolver: (name: string) => Teacher | undefined
-        ): string[] => {
-          const entry = teacherNamesById.get(subjectId);
-          if (!entry) return [];
-          const orderedNames = Array.from(new Set([...(entry.hoved ?? []), ...(entry.sam ?? [])]));
-          const ids: string[] = [];
-          for (const teacherName of orderedNames) {
-            const resolved = resolver(teacherName);
-            if (!resolved) continue;
-            if (!ids.includes(resolved.id)) {
-              ids.push(resolved.id);
-            }
-          }
-          return ids;
-        };
-
-        const applyStillingsplanAssignments = (
-          sourceSubjects: Subject[],
-          sourceBlocks: Block[],
-          resolver: (name: string) => Teacher | undefined
-        ): { updatedSubjects: Subject[]; updatedBlocks: Block[]; updatedCount: number } => {
-          let localUpdatedCount = 0;
-          const nextSubjects = sourceSubjects.map((subj) => {
-            const entry = teacherNamesById.get(subj.id);
-            const newAvdeling = entry?.avdeling
-              || avdelingBySubjectName.get(subj.name.toLowerCase())
-              || subj.avdeling;
-            if (!entry) {
-              return newAvdeling !== subj.avdeling ? { ...subj, avdeling: newAvdeling } : subj;
-            }
-
-            const resolvedTeacherIds = resolveTeacherIdsForSubject(subj.id, resolver);
-            localUpdatedCount++;
-            return {
-              ...subj,
-              teacher_id: resolvedTeacherIds[0] ?? "",
-              teacher_ids: resolvedTeacherIds,
-              avdeling: newAvdeling || undefined,
-            };
-          });
-
-          const nextBlocks = sourceBlocks.map((block) => {
-            if (!Array.isArray(block.subject_entries) || block.subject_entries.length === 0) {
-              return block;
-            }
-            const nextEntries = block.subject_entries.map((entry) => {
-              if (!entry?.subject_id || !teacherNamesById.has(entry.subject_id)) {
-                return entry;
-              }
-              const resolvedTeacherIds = resolveTeacherIdsForSubject(entry.subject_id, resolver);
-              return {
-                ...entry,
-                teacher_id: resolvedTeacherIds[0] ?? "",
-                teacher_ids: resolvedTeacherIds,
-              };
-            });
-            return { ...block, subject_entries: nextEntries };
-          });
-
-          return { updatedSubjects: nextSubjects, updatedBlocks: nextBlocks, updatedCount: localUpdatedCount };
-        };
-
-        const missingTeacherNames = new Map<string, { name: string; avdeling?: string }>();
-        teacherNamesById.forEach((entry) => {
-          const names = [...entry.hoved, ...entry.sam];
-          names.forEach((name) => {
-            const key = normalizeTeacherKey(name);
-            if (!key || resolveTeacher(name)) return;
-            if (!missingTeacherNames.has(key)) {
-              missingTeacherNames.set(key, {
-                name,
-                avdeling: avdelingByTeacherName.get(key),
-              });
-            }
-          });
+        let updatedCount = 0;
+        const updatedSubjects = subjects.map((subj) => {
+          const entry = teacherNamesById.get(subj.id);
+          // Resolve avdeling: from this subject's entry, or from the family name map
+          const newAvdeling = entry?.avdeling
+            || avdelingBySubjectName.get(subj.name.toLowerCase())
+            || subj.avdeling;
+          if (!entry) return newAvdeling !== subj.avdeling ? { ...subj, avdeling: newAvdeling } : subj;
+          const [firstHoved, ...restHoved] = entry.hoved;
+          const otherNames = [...new Set([...restHoved, ...entry.sam])].filter((n) => n !== firstHoved);
+          const hoofdObj = firstHoved ? resolveTeacher(firstHoved) : undefined;
+          const otherObjs = otherNames.map((n) => resolveTeacher(n)).filter(Boolean) as Teacher[];
+          const newTid = hoofdObj?.id ?? "";
+          const newTids = [...(hoofdObj ? [hoofdObj.id] : []), ...otherObjs.map((t) => t.id)];
+          updatedCount++;
+          return { ...subj, teacher_id: newTid, teacher_ids: newTids, avdeling: newAvdeling || undefined };
         });
-
-        const { updatedSubjects, updatedBlocks, updatedCount } = applyStillingsplanAssignments(subjects, blocks, resolveTeacher);
 
         setTeachers(allTeachers);
         setSubjects(updatedSubjects);
-        setBlocks(updatedBlocks);
 
         // Prompt for avdeling if new teachers have none
         const needsAvd = addedTeachers.filter((t) => !t.avdeling);
@@ -5304,69 +5375,9 @@ export default function Home() {
           setPendingAvdelingTeachers(needsAvd.map((t) => ({ id: t.id, name: t.name, avdeling: "" })));
         }
 
-        const missingList = Array.from(missingTeacherNames.values()).sort((a, b) => a.name.localeCompare(b.name, "nb"));
-        if (missingList.length > 0) {
-          const missingTeachersToCreate: Teacher[] = [];
-          for (const mt of missingList) {
-            const id = makeUniqueId(`teacher_${toSlug(mt.name) || "item"}`, [
-              ...allTeachers.map((t) => t.id),
-              ...missingTeachersToCreate.map((t) => t.id),
-            ]);
-            missingTeachersToCreate.push({
-              id,
-              name: mt.name,
-              avdeling: mt.avdeling,
-              preferred_avoid_timeslots: [],
-              unavailable_timeslots: [],
-              workload_percent: 100,
-              preferred_room_ids: [],
-              room_requirement_mode: "always",
-            });
-          }
-
-          const listedNames = missingList.slice(0, 12).map((t) => t.name).join(", ");
-          const extraCount = missingList.length > 12 ? ` (+${missingList.length - 12} til)` : "";
-          openConfirm(
-            `Disse lærerne finnes ikke i Lærere-fanen: ${listedNames}${extraCount}. Vil du legge dem til automatisk?`,
-            () => {
-              const createdByKey = new Map<string, Teacher>();
-              for (const t of missingTeachersToCreate) {
-                createdByKey.set(normalizeTeacherKey(t.name), t);
-              }
-
-              const resolveWithCreated = (name: string): Teacher | undefined => {
-                return resolveTeacher(name) ?? createdByKey.get(normalizeTeacherKey(name));
-              };
-
-              setTeachers((prev) => {
-                const prevByName = new Set(prev.map((t) => normalizeTeacherKey(t.name)));
-                const toAdd = missingTeachersToCreate.filter((t) => !prevByName.has(normalizeTeacherKey(t.name)));
-                return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
-              });
-
-              setSubjects((prev) => applyStillingsplanAssignments(prev, blocks, resolveWithCreated).updatedSubjects);
-              setBlocks((prev) => applyStillingsplanAssignments(subjects, prev, resolveWithCreated).updatedBlocks);
-
-              const missingWithoutAvdeling = missingTeachersToCreate
-                .filter((t) => !t.avdeling)
-                .map((t) => ({ id: t.id, name: t.name, avdeling: "" }));
-              if (missingWithoutAvdeling.length > 0) {
-                setPendingAvdelingTeachers((prev) => {
-                  const seen = new Set(prev.map((t) => t.id));
-                  const append = missingWithoutAvdeling.filter((t) => !seen.has(t.id));
-                  return append.length > 0 ? [...prev, ...append] : prev;
-                });
-              }
-
-              const importedTeacherCount = addedTeachers.length + missingTeachersToCreate.length;
-              setStatusText(`Oppdaterte ${updatedCount} fag, la til ${importedTeacherCount} ny(e) lærere.`);
-            }
-          );
-          setStatusText(`Oppdaterte ${updatedCount} fag. Fant ${missingList.length} lærer(e) som ikke finnes i Lærere-fanen.`);
-          return;
-        }
-
-        setStatusText(`Oppdaterte ${updatedCount} fag${addedTeachers.length > 0 ? `, la til ${addedTeachers.length} ny(e) lærere` : ""}.`);
+        setStatusText(
+          `Oppdaterte ${updatedCount} fag${addedTeachers.length > 0 ? `, la til ${addedTeachers.length} ny(e) lærere` : ""}.`
+        );
       } catch (err) {
         console.error(err);
         setStatusText("Feil ved lesing av stillingsplan-fil.");
@@ -6602,8 +6613,9 @@ export default function Home() {
       const hasRoomModePatch = Object.prototype.hasOwnProperty.call(patch, "room_requirement_mode");
       const hasPreferredRoomsPatch = Object.prototype.hasOwnProperty.call(patch, "preferred_room_ids");
       const hasAvdelingPatch = Object.prototype.hasOwnProperty.call(patch, "avdeling");
+      const hasDoublePatch = Object.prototype.hasOwnProperty.call(patch, "prefer_double_lesson");
       const shouldPropagateRoomSettings =
-        target.subject_type === "fellesfag" && (hasRoomModePatch || hasPreferredRoomsPatch);
+        target.subject_type === "fellesfag" && (hasRoomModePatch || hasPreferredRoomsPatch || hasDoublePatch);
       const shouldPropagateAvdeling =
         target.subject_type === "fellesfag" && hasAvdelingPatch;
 
@@ -6642,6 +6654,7 @@ export default function Home() {
                 preferred_room_ids: hasPreferredRoomsPatch
                   ? (Array.isArray(patch.preferred_room_ids) ? patch.preferred_room_ids.filter(Boolean) : [])
                   : subject.preferred_room_ids,
+                prefer_double_lesson: hasDoublePatch ? patch.prefer_double_lesson : subject.prefer_double_lesson,
               }
           : isFellesfagFamilyForAvdeling
             ? { ...subject, avdeling: patch.avdeling }
@@ -6787,12 +6800,15 @@ export default function Home() {
     setStatusText(`Slettet fag og ${toRemove.size - 1} klasseilordning(er).`);
   }
 
-  async function generateSchedule() {
+  async function generateSchedule(options: { continueFrom?: ScheduledItem[] } = {}) {
+    const continueFrom = options.continueFrom ?? [];
     const runId = generationRunRef.current + 1;
     generationRunRef.current = runId;
     generationStartedAtRef.current = Date.now();
     setLoading(true);
-    const startStatus = `Genererer timeplan ${runId}...`;
+    const startStatus = continueFrom.length > 0
+      ? `Fortsetter søket fra forrige timeplan (kjøring ${runId})...`
+      : `Genererer timeplan ${runId}...`;
     setStatusText(startStatus);
     openGenerationPopup("running", startStatus, runId);
     setGenerationPhase("Fase 1/4: Forbereder inndata...");
@@ -6800,9 +6816,12 @@ export default function Home() {
     setPlacementWarningDetails([]);
     setPlacementWarningSummary("");
     setLastGenerateResponse(null);
+    setTeacherSwapResult(null);
     setCautionsList([]);
     setLastRunMetadata(null);
-    setSchedule([]);
+    if (continueFrom.length === 0) {
+      setSchedule([]);
+    }
 
     try {
       const blockReferencedSubjectIds = new Set<string>([
@@ -6910,9 +6929,9 @@ export default function Home() {
         timeslots: timeslots ?? [],
         alternating_weeks_enabled: enableAlternatingWeeks,
         alternate_non_block_subjects: alternateNonBlockSubjects,
-        solver_engine: "cp_sat_experimental",
-        solver_timeout_seconds: Math.max(5, Math.min(600, Math.round(solverTimeoutSeconds))),
-        solver_num_seeds: Math.max(1, Math.min(32, Math.round(solverNumSeeds))),
+        solver_engine: "cp_sat_v2",
+        solver_timeout_seconds: Math.max(5, Math.min(3600, Math.round(solverTimeoutSeconds))),
+        warm_start_schedule: continueFrom,
         blocks: (blocks ?? []).map((block) => ({
           id: block.id,
           name: block.name,
@@ -6925,18 +6944,20 @@ export default function Home() {
       };
 
       let bodyStr: string;
-      const requestTimeoutMs = ((payload.solver_timeout_seconds ?? 90) + 5) * 1000;
+      // Extra slack beyond the solver limit for room assignment and evaluation.
+      const requestTimeoutMs = ((payload.solver_timeout_seconds ?? 90) + 30) * 1000;
       try {
         bodyStr = JSON.stringify(payload);
       } catch (err) {
         throw new Error(`Could not serialize payload: ${err instanceof Error ? err.message : String(err)}`);
       }
+      lastGeneratePayloadRef.current = bodyStr;
 
       setGenerationPhase("Fase 2/4: Kobler til backend...");
       // Probe the health endpoint with a short timeout to detect cold-start (Render free tier).
       // If the probe takes more than 2s, switch status to "waking up" while we wait.
       try {
-        const probeBase = API_BASE_CANDIDATES[0];
+        const probeBase = getApiBaseCandidates()[0];
         const probeController = new AbortController();
         const probeTimeout = window.setTimeout(() => probeController.abort(), 2000);
         const probeStart = Date.now();
@@ -6968,7 +6989,12 @@ export default function Home() {
       // fetch resolves only when backend responds, which includes solver time.
       // Show this explicitly so long waits are not misread as request upload time.
       setGenerationPhase("Fase 3/4: Backend l\u00f8ser timeplan...");
-      const res = await postGenerateWithFallback(bodyStr, runId, requestTimeoutMs);
+      const progressKey = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      startGenerationScorePolling(progressKey, startStatus);
+      const res = await postGenerateWithFallback(bodyStr, runId, requestTimeoutMs, "/generate-schedule", {
+        "X-Progress-Id": progressKey,
+      });
+      clearGenerationScorePolling();
 
       if (!res.ok) {
         let detail = `Server error ${res.status}`;
@@ -7020,7 +7046,7 @@ export default function Home() {
       setStatusText(successStatus);
       setLastRunMetadata(data.metadata ?? null);
       openGenerationPopup(
-        data.status === "success" ? "success" : "error",
+        data.status === "success" ? "success" : data.status === "partial" ? "partial" : "error",
         successWithElapsed,
         runId,
         attemptDetails,
@@ -7039,6 +7065,7 @@ export default function Home() {
       setStatusText(failStatus);
       openGenerationPopup("error", failStatus, runId);
     } finally {
+      clearGenerationScorePolling();
       clearGenerationProgressTicker();
       setLoading(false);
     }
@@ -7049,9 +7076,50 @@ export default function Home() {
     setPlacementWarningDetails([]);
     setPlacementWarningSummary("");
     setLastGenerateResponse(null);
+    setTeacherSwapResult(null);
     setCautionsList([]);
     setLastRunMetadata(null);
     setStatusText("Generert timeplan slettet. Inndata og begrensninger er uendret.");
+  }
+
+  async function findTeacherSwaps() {
+    const bodyStr = lastGeneratePayloadRef.current;
+    if (!bodyStr) {
+      return;
+    }
+    setTeacherSwapLoading(true);
+    setTeacherSwapResult(null);
+    setStatusText("Tester lærerbytter (kan ta et par minutter)...");
+    try {
+      const res = await postGenerateWithFallback(bodyStr, generationRunRef.current, 300_000, "/suggest-teacher-swaps");
+      if (!res.ok) {
+        throw new Error(`Server error ${res.status}`);
+      }
+      const data: TeacherSwapResponse = await res.json();
+      setTeacherSwapResult(data);
+      setStatusText(data.message);
+    } catch (error) {
+      setStatusText(`Søket etter lærerbytter mislyktes: ${error instanceof Error ? error.message : "Ukjent feil"}`);
+    } finally {
+      setTeacherSwapLoading(false);
+    }
+  }
+
+  function applyTeacherSwaps(suggestion: TeacherSwapSuggestion) {
+    const newTeachers = new Map<string, string[]>();
+    for (const swap of suggestion.swaps) {
+      newTeachers.set(swap.subject_a_id, swap.teachers_b);
+      newTeachers.set(swap.subject_b_id, swap.teachers_a);
+    }
+    const count = suggestion.swaps.length;
+    openConfirm(`Bytte lærer i ${count} fagpar? Dette endrer lærerne på fagene.`, () => {
+      setSubjects((prev) => prev.map((subject) => {
+        const teacherIds = newTeachers.get(subject.id);
+        return teacherIds ? { ...subject, teacher_id: teacherIds[0] ?? "", teacher_ids: [...teacherIds] } : subject;
+      }));
+      setTeacherSwapResult(null);
+      setStatusText(`Byttet lærer i ${count} fagpar. Trykk «Generer timeplan» for å lage ny timeplan.`);
+    });
   }
 
   const renderSubjectCards = (
@@ -7201,6 +7269,22 @@ export default function Home() {
                     <option value="Realfag">Realfag</option>
                     <option value="Samfunnsfag">Samfunnsfag</option>
                     <option value="Språk">Språk</option>
+                  </select>
+                </div>
+                <div
+                  className="calendar-field"
+                  title="Dobbelttime = to økter etter hverandre samme dag (time 1+2 eller 3+4). Automatisk gjelder Norsk vg3."
+                >
+                  <label>Dobbelttime</label>
+                  <select
+                    value={subject.prefer_double_lesson === undefined ? "auto" : subject.prefer_double_lesson ? "yes" : "no"}
+                    onChange={(e) => updateSubjectCard(subject.id, {
+                      prefer_double_lesson: e.target.value === "auto" ? undefined : e.target.value === "yes",
+                    })}
+                  >
+                    <option value="auto">Automatisk</option>
+                    <option value="yes">Ja, prøv å få til</option>
+                    <option value="no">Nei</option>
                   </select>
                 </div>
               </div>
@@ -7743,7 +7827,9 @@ export default function Home() {
                   ? `Genererer timeplan ${generationPopup.runId ?? ""}`
                   : generationPopup.tone === "success"
                     ? `Kjøring ${generationPopup.runId ?? ""} fullført`
-                    : `Kjøring ${generationPopup.runId ?? ""} mislyktes`}
+                    : generationPopup.tone === "partial"
+                      ? `Kjøring ${generationPopup.runId ?? ""} fullført med mangler`
+                      : `Kjøring ${generationPopup.runId ?? ""} mislyktes`}
               </strong>
               {generationPopup.tone !== "running" && (
                 <button
@@ -7757,6 +7843,9 @@ export default function Home() {
             </div>
             <p>{generationPopup.message}</p>
             {generationPopup.details && <p className="generation-popup-details">{generationPopup.details}</p>}
+            {generationPopup.tone === "running" && generationScoreText && (
+              <p className="generation-popup-details">{generationScoreText}</p>
+            )}
             {generationPopup.tone === "running" && (
               <div className="generation-popup-progress">
                 <span className="generation-popup-spinner" aria-hidden="true" />
@@ -7809,7 +7898,7 @@ export default function Home() {
             className={`tab-button ${activeTab === tab.id ? "active" : ""}`}
             onClick={() => {
               setActiveTab(tab.id);
-              fetch(`${API_BASE_CANDIDATES[0]}/health`, { method: "GET", cache: "no-store" }).catch(() => {});
+              fetch(`${getApiBaseCandidates()[0]}/health`, { method: "GET", cache: "no-store" }).catch(() => {});
             }}
           >
             <span>{tab.id === "files" ? 0 : index}</span>
@@ -9343,6 +9432,24 @@ export default function Home() {
                                     }}
                                   />
                                   Link
+                                </label>
+                              </div>
+                              <div
+                                className="faggrupper-units-field"
+                                title="Tillat ujevn fordeling mellom uke A og B: én uke 45 min mer, den andre 45 min mindre (f.eks. 7x45 og 5x45 i stedet for 6x45 begge uker)."
+                              >
+                                <label className="faggrupper-force-label">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(subject.allow_uneven_weeks)}
+                                    disabled={!isClassCopy}
+                                    onChange={(e) => {
+                                      updateSubjectCard(subject.id, {
+                                        allow_uneven_weeks: e.target.checked || undefined,
+                                      });
+                                    }}
+                                  />
+                                  Ujevn A/B
                                 </label>
                               </div>
                             </div>
@@ -11148,8 +11255,18 @@ export default function Home() {
 
         <section className="toolbar">
           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "nowrap" }}>
-            <button type="button" onClick={generateSchedule} disabled={loading} style={{ width: "auto" }}>
+            <button type="button" onClick={() => generateSchedule()} disabled={loading} style={{ width: "auto" }}>
               {loading ? "Genererer..." : "Generer timeplan"}
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => generateSchedule({ continueFrom: schedule })}
+              disabled={loading || schedule.length === 0}
+              style={{ width: "auto" }}
+              title="Starter fra timeplanen som vises nå og bruker tidsgrensen på å forbedre den."
+            >
+              Fortsett søket
             </button>
             <button
               type="button"
@@ -11164,13 +11281,13 @@ export default function Home() {
               <input
                 type="number"
                 min={5}
-                max={600}
+                max={3600}
                 step={5}
                 value={solverTimeoutDraft !== "" ? solverTimeoutDraft : solverTimeoutSeconds}
                 onChange={(e) => setSolverTimeoutDraft(e.target.value)}
                 onBlur={(e) => {
                   const parsed = Number(e.target.value);
-                  const clamped = isNaN(parsed) ? solverTimeoutSeconds : Math.max(5, Math.min(600, Math.round(parsed)));
+                  const clamped = isNaN(parsed) ? solverTimeoutSeconds : Math.max(5, Math.min(3600, Math.round(parsed)));
                   setSolverTimeoutSeconds(clamped);
                   setSolverTimeoutDraft("");
                 }}
@@ -11178,25 +11295,22 @@ export default function Home() {
               />
               s
             </label>
-            <label style={{ fontSize: "0.85rem", display: "flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap" }}
-              title="Antall tilfeldige startpunkter CP-SAT prøver. Flere gir bedre sjanse for optimal løsning, men tar mer tid.">
-              Seeds:
-              <input
-                type="number"
-                min={1}
-                max={32}
-                step={1}
-                value={solverNumSeedsDraft !== "" ? solverNumSeedsDraft : solverNumSeeds}
-                onChange={(e) => setSolverNumSeedsDraft(e.target.value)}
-                onBlur={(e) => {
-                  const parsed = Number(e.target.value);
-                  const clamped = isNaN(parsed) ? solverNumSeeds : Math.max(1, Math.min(32, Math.round(parsed)));
-                  setSolverNumSeeds(clamped);
-                  setSolverNumSeedsDraft("");
-                }}
-                style={{ width: "48px", fontSize: "0.85rem", padding: "2px 4px" }}
-              />
-            </label>
+            {isDeployedPage && (
+              <label
+                style={{ fontSize: "0.85rem", display: "flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap" }}
+                title="Sender genereringen til løseren på denne PC-en (start-local.bat må kjøre). Raskere og uten tidsbegrensning fra skytjenesten."
+              >
+                <input
+                  type="checkbox"
+                  checked={useLocalSolver}
+                  onChange={(e) => {
+                    setUseLocalSolver(e.target.checked);
+                    window.localStorage.setItem(LOCAL_SOLVER_STORAGE_KEY, e.target.checked ? "1" : "0");
+                  }}
+                />
+                Bruk løser på denne PC-en
+              </label>
+            )}
             <div className="status" style={{ marginBottom: 0 }}>{statusText}</div>
           </div>
           {/* ── Schedule snapshot save/restore ── */}
@@ -11273,15 +11387,30 @@ export default function Home() {
               <div className="status-warning-content">
                 <p>
                   Motor: {
-                    (lastRunMetadata.solver_engine_effective_cp_sat ?? 0) > 0
-                      ? "CP-SAT eksperimentell"
-                      : "Trinnvis"
+                    (lastRunMetadata.solver_engine_v2 ?? 0) > 0
+                      ? "CP-SAT v2"
+                      : (lastRunMetadata.solver_engine_effective_cp_sat ?? 0) > 0
+                        ? "CP-SAT eksperimentell"
+                        : "Trinnvis"
                   }
                   {((lastRunMetadata.solver_engine_cp_sat_requested ?? 0) > 0
                     && (lastRunMetadata.solver_engine_effective_staged ?? 0) > 0)
                     ? " (reserve til trinnvis)"
                     : ""}
                 </p>
+                {(lastRunMetadata.solver_engine_v2 ?? 0) > 0 ? (
+                  <ul>
+                    <li>Tidsgrense: {Math.round(lastRunMetadata.solver_timeout_seconds ?? 0)}s, brukt {Math.round(lastRunMetadata.wall_seconds ?? 0)}s, {Math.round(lastRunMetadata.attempt_workers ?? 0)} kjerner</li>
+                    <li>Plasserte ikke-blokk-enheter: {Math.round(lastRunMetadata.placed_units_non_block ?? 0)} / {Math.round(lastRunMetadata.required_units_non_block ?? 0)}</li>
+                    <li>Mangler: {Math.round(lastRunMetadata.selected_shortage_units ?? 0)}x45 min</li>
+                    <li>Brudd på harde regler: {Math.round(lastRunMetadata.hard_violations ?? 0)}</li>
+                    <li>
+                      Løseren ble ferdig: {(lastRunMetadata.proven_optimal ?? 0) > 0
+                        ? "ja, dette er beste mulige timeplan"
+                        : "nei, tiden gikk ut («Fortsett søket» kan forbedre den)"}
+                    </li>
+                  </ul>
+                ) : (
                 <ul>
                   <li>Tidsavbrudd forespørt: {Math.round(lastRunMetadata.solver_timeout_seconds ?? 0)}s</li>
                   <li>Tidsavbrudd inntrådt: {(lastRunMetadata.timed_out ?? 0) > 0 ? "ja" : "nei"}</li>
@@ -11291,6 +11420,7 @@ export default function Home() {
                   <li>Valgte mangelenheter: {Math.round(lastRunMetadata.selected_shortage_units ?? 0)}</li>
                   <li>Etterbehandling hoppet over (tidsavbruddssikring): {(lastRunMetadata.postprocess_skipped_timeout ?? 0) > 0 ? "ja" : "nei"}</li>
                 </ul>
+                )}
               </div>
             </details>
           )}
@@ -11343,6 +11473,59 @@ export default function Home() {
                     </li>
                   ))}
                 </ul>
+
+                <div className="teacher-swap-section">
+                  <button
+                    type="button"
+                    className="secondary"
+                    style={{ width: "auto" }}
+                    onClick={findTeacherSwaps}
+                    disabled={teacherSwapLoading || loading || !lastGeneratePayloadRef.current}
+                    title="Siste utvei: tester om bytte av lærer mellom fag med samme navn i ulike klasser gir plass til flere timer. Ingenting endres før du trykker «Bruk»."
+                  >
+                    {teacherSwapLoading ? "Tester lærerbytter..." : "Finn lærerbytter"}
+                  </button>
+                  {teacherSwapResult && (
+                    <>
+                      <p>{teacherSwapResult.message}</p>
+                      {teacherSwapResult.suggestions.length > 0 && (
+                        <ol>
+                          {teacherSwapResult.suggestions.map((suggestion, index) => (
+                            <li key={suggestion.swaps.map((swap) => `${swap.subject_a_id}-${swap.subject_b_id}`).join("|")}>
+                              <strong>
+                                {index === 0 ? "Best: " : ""}
+                                {suggestion.missing_units === 0
+                                  ? "alle timer får plass"
+                                  : `${suggestion.missing_units}x45 min mangler fortsatt`}
+                              </strong>
+                              {` (+${suggestion.gained_units}x45 min med ${suggestion.swaps.length} bytte${suggestion.swaps.length === 1 ? "" : "r"})`}
+                              <ul>
+                                {suggestion.swaps.map((swap) => (
+                                  <li key={`${swap.subject_a_id}-${swap.subject_b_id}`}>
+                                    {swap.subject_name}:{" "}
+                                    {swap.class_a_ids.map((id) => classNameById[id] ?? id).join(", ")}
+                                    {" "}({swap.teachers_a.map((id) => teacherNameById[id] ?? id).join(", ")}, {swap.hours_a}x45)
+                                    {" ↔ "}
+                                    {swap.class_b_ids.map((id) => classNameById[id] ?? id).join(", ")}
+                                    {" "}({swap.teachers_b.map((id) => teacherNameById[id] ?? id).join(", ")}, {swap.hours_b}x45)
+                                  </li>
+                                ))}
+                              </ul>
+                              <button
+                                type="button"
+                                className="secondary"
+                                style={{ width: "auto" }}
+                                onClick={() => applyTeacherSwaps(suggestion)}
+                              >
+                                Bruk
+                              </button>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </>
+                  )}
+                </div>
 
               </div>
             </details>

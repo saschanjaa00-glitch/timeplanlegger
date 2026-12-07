@@ -2560,6 +2560,11 @@ button.secondary {
   background: #fff0f0;
 }
 
+.generation-popup-partial {
+  border-color: #d3a95a;
+  background: #fff8ea;
+}
+
 .generation-popup-header {
   display: flex;
   align-items: center;
