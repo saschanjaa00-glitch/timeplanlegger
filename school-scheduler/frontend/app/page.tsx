@@ -1,10 +1,8 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "xlsx";
 import type { Row as ExcelRow } from "exceljs";
-import { supabase, type CloudSavefile } from "../lib/supabase";
-import type { User } from "@supabase/supabase-js";
 
 type Subject = {
   id: string;
@@ -351,33 +349,6 @@ function mergeScheduleForDisplay(items: ScheduledItem[]): ScheduledItem[] {
     }
     return a.subject_name.localeCompare(b.subject_name);
   });
-}
-
-function reduceCloudSnapshots(snapshots: CloudSavefile[]): { kept: CloudSavefile[]; removedIds: string[] } {
-  const kept: CloudSavefile[] = [];
-  const removedIds: string[] = [];
-  let newestKeptAt: number | null = null;
-
-  for (const snapshot of snapshots) {
-    const createdAt = Date.parse(snapshot.created_at);
-
-    if (kept.length >= MAX_CLOUD_SNAPSHOTS) {
-      removedIds.push(snapshot.id);
-      continue;
-    }
-
-    if (newestKeptAt !== null && Number.isFinite(createdAt) && newestKeptAt - createdAt < CLOUD_SNAPSHOT_INTERVAL_MS) {
-      removedIds.push(snapshot.id);
-      continue;
-    }
-
-    kept.push(snapshot);
-    if (Number.isFinite(createdAt)) {
-      newestKeptAt = createdAt;
-    }
-  }
-
-  return { kept, removedIds };
 }
 
 function formatGeneratedScheduleStatus(data: GenerateResponse, runId: number): string {
@@ -856,10 +827,6 @@ const DAY_END_MINUTES = 16 * 60;
 const TIMELINE_TOTAL_MINUTES = DAY_END_MINUTES - DAY_START_MINUTES;
 const STORAGE_KEY = "school_scheduler_state_v3";
 const LEGACY_STORAGE_KEYS = ["school_scheduler_state_v2", "school_scheduler_state_v1"];
-const MAX_CLOUD_SNAPSHOTS = 12;
-const CLOUD_SNAPSHOT_INTERVAL_MINUTES = 20;
-const CLOUD_SNAPSHOT_INTERVAL_MS = CLOUD_SNAPSHOT_INTERVAL_MINUTES * 60 * 1000;
-const CLOUD_SNAPSHOT_FETCH_LIMIT = 100;
 const COMPARE_PALETTE = [
   "#e76f51",
   "#2a9d8f",
@@ -1180,6 +1147,50 @@ function makeUniqueId(base: string, existingIds: string[]): string {
     i += 1;
   }
   return `${base}_${i}`;
+}
+
+// The Fag tab lists fellesfag templates (no class); recreate them when only per-class copies exist.
+function ensureFellesfagTemplates(subjects: Subject[]): Subject[] {
+  const templateNames = new Set(
+    subjects.filter((s) => s.subject_type === "fellesfag" && s.class_ids.length !== 1).map((s) => s.name),
+  );
+  const copiesByName = new Map<string, Subject[]>();
+  for (const subject of subjects) {
+    if (subject.subject_type === "fellesfag" && subject.class_ids.length === 1 && !templateNames.has(subject.name)) {
+      copiesByName.set(subject.name, [...(copiesByName.get(subject.name) ?? []), subject]);
+    }
+  }
+  if (copiesByName.size === 0) {
+    return subjects;
+  }
+
+  const ids = subjects.map((s) => s.id);
+  const templates: Subject[] = [];
+  for (const [name, copies] of copiesByName) {
+    const hourCounts = new Map<number, number>();
+    for (const copy of copies) {
+      hourCounts.set(copy.sessions_per_week, (hourCounts.get(copy.sessions_per_week) ?? 0) + 1);
+    }
+    const commonHours = [...hourCounts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    const first = copies[0];
+    const id = makeUniqueId(`subject_${toSlug(name) || "item"}`, ids);
+    ids.push(id);
+    templates.push({
+      id,
+      name,
+      teacher_id: "",
+      teacher_ids: [],
+      class_ids: [],
+      subject_type: "fellesfag",
+      avdeling: first.avdeling,
+      sessions_per_week: commonHours,
+      force_place: false,
+      preferred_room_ids: first.preferred_room_ids ?? [],
+      room_requirement_mode: first.room_requirement_mode ?? "always",
+      prefer_double_lesson: first.prefer_double_lesson,
+    });
+  }
+  return [...subjects, ...templates];
 }
 
 function toMinutes(value?: string): number {
@@ -1601,31 +1612,10 @@ export default function Home() {
   const [teacherOnSiteOverloadFilter, setTeacherOnSiteOverloadFilter] = useState<"all" | "over">("all");
   const [savedJsonExports, setSavedJsonExports] = useState<SavedJsonExport[]>([]);
   const [savedScheduleSnapshots, setSavedScheduleSnapshots] = useState<SavedScheduleSnapshot[]>([]);
-  const [periodicSnapshotsCollapsed, setPeriodicSnapshotsCollapsed] = useState(true);
   const [snapshotName, setSnapshotName] = useState("");
   const [exportFilterKind, setExportFilterKind] = useState<"all" | "class" | "block" | "teacher" | "room">("all");
   const [exportFilterId, setExportFilterId] = useState("");
 
-  // ── Supabase cloud save state ──────────────────────────────────────────────
-  const [cloudUser, setCloudUser] = useState<User | null>(null);
-  const [cloudSnapshots, setCloudSnapshots] = useState<CloudSavefile[]>([]);
-  const [saveNameModalOpen, setSaveNameModalOpen] = useState(false);
-  const [saveNameInput, setSaveNameInput] = useState("");
-  const [cloudEmail, setCloudEmail] = useState("");
-  const [cloudAuthStatus, setCloudAuthStatus] = useState<"idle" | "sending" | "sent" | "error">("idle");
-  const [cloudAuthError, setCloudAuthError] = useState("");
-  const [cloudLoginMode, setCloudLoginMode] = useState<"magic" | "password">("password");
-  const [cloudPassword, setCloudPassword] = useState("");
-  const [cloudPasswordMode, setCloudPasswordMode] = useState<"signin" | "signup">("signin");
-  const [cloudAuthSuccessMessage, setCloudAuthSuccessMessage] = useState("");
-  const [cloudRecoveryMode, setCloudRecoveryMode] = useState(false);
-  const [cloudRecoveryPassword, setCloudRecoveryPassword] = useState("");
-  const [cloudRecoveryPasswordConfirm, setCloudRecoveryPasswordConfirm] = useState("");
-  const [cloudSavefiles, setCloudSavefiles] = useState<CloudSavefile[]>([]);
-  const [cloudLoading, setCloudLoading] = useState(false);
-  const [cloudSaveStatus, setCloudSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [renamingCloudId, setRenamingCloudId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
   const [showUltrawideTimeline, setShowUltrawideTimeline] = useState(true);
   const [hoveredTimelineEventKey, setHoveredTimelineEventKey] = useState<string | null>(null);
   const [hoveredTimelineSubjectId, setHoveredTimelineSubjectId] = useState<string | null>(null);
@@ -1879,7 +1869,7 @@ export default function Home() {
 
   function applyPersistedState(parsed: Partial<PersistedState>) {
     if (Array.isArray(parsed.subjects)) {
-      setSubjects(parsed.subjects.map((subject) => normalizeSubject(subject)));
+      setSubjects(ensureFellesfagTemplates(parsed.subjects.map((subject) => normalizeSubject(subject))));
     }
     if (Array.isArray(parsed.teachers)) {
       setTeachers(parsed.teachers.map((teacher) => normalizeTeacher(teacher)));
@@ -2030,203 +2020,6 @@ export default function Home() {
     }
   }
 
-  // ── Supabase cloud helpers ─────────────────────────────────────────────────
-
-  async function sendMagicLink(email: string) {
-    setCloudAuthStatus("sending");
-    setCloudAuthError("");
-    setCloudAuthSuccessMessage("");
-    const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: true } });
-    if (error) {
-      setCloudAuthStatus("error");
-      setCloudAuthError(error.message);
-    } else {
-      setCloudAuthStatus("sent");
-      setCloudAuthSuccessMessage("Sjekk e-posten din for en innloggingslenke. Klikk på lenken for å logge inn.");
-    }
-  }
-
-  async function signInWithPassword(email: string, password: string) {
-    setCloudAuthStatus("sending");
-    setCloudAuthError("");
-    setCloudAuthSuccessMessage("");
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) {
-      setCloudAuthStatus("error");
-      setCloudAuthError(error.message);
-    } else {
-      setCloudAuthStatus("idle");
-    }
-  }
-
-  async function signUpWithPassword(email: string, password: string) {
-    setCloudAuthStatus("sending");
-    setCloudAuthError("");
-    setCloudAuthSuccessMessage("");
-    const { error } = await supabase.auth.signUp({ email, password });
-    if (error) {
-      setCloudAuthStatus("error");
-      setCloudAuthError(error.message);
-    } else {
-      setCloudAuthStatus("sent");
-      setCloudAuthSuccessMessage("Konto opprettet! Sjekk e-posten din for bekreftelseslenke, deretter logg inn.");
-    }
-  }
-
-  async function sendPasswordResetEmail(email: string) {
-    setCloudAuthStatus("sending");
-    setCloudAuthError("");
-    setCloudAuthSuccessMessage("");
-    const redirectTo = typeof window !== "undefined" ? window.location.origin : undefined;
-    const { error } = redirectTo
-      ? await supabase.auth.resetPasswordForEmail(email, { redirectTo })
-      : await supabase.auth.resetPasswordForEmail(email);
-
-    if (error) {
-      setCloudAuthStatus("error");
-      setCloudAuthError(error.message);
-    } else {
-      setCloudAuthStatus("sent");
-      setCloudAuthSuccessMessage("Sjekk e-posten din for lenken til å nullstille passordet.");
-    }
-  }
-
-  async function updateRecoveredPassword(password: string) {
-    setCloudAuthStatus("sending");
-    setCloudAuthError("");
-    setCloudAuthSuccessMessage("");
-    const { error } = await supabase.auth.updateUser({ password });
-
-    if (error) {
-      setCloudAuthStatus("error");
-      setCloudAuthError(error.message);
-      return;
-    }
-
-    setCloudRecoveryMode(false);
-    setCloudRecoveryPassword("");
-    setCloudRecoveryPasswordConfirm("");
-    setCloudPassword("");
-    setCloudPasswordMode("signin");
-    setCloudAuthStatus("sent");
-    setCloudAuthSuccessMessage("Passordet er oppdatert. Du er nå logget inn med det nye passordet.");
-  }
-
-  async function signOutCloud() {
-    await supabase.auth.signOut();
-    setCloudUser(null);
-    setCloudSavefiles([]);
-    setCloudAuthStatus("idle");
-    setCloudAuthError("");
-    setCloudAuthSuccessMessage("");
-    setCloudRecoveryMode(false);
-    setCloudRecoveryPassword("");
-    setCloudRecoveryPasswordConfirm("");
-  }
-
-  const loadCloudSavefiles = useCallback(async () => {
-    setCloudLoading(true);
-    const { data, error } = await supabase
-      .from("savefiles")
-      .select("id, user_id, name, created_at, updated_at")
-      .not("name", "like", "_snapshot_%")
-      .order("updated_at", { ascending: false });
-    setCloudLoading(false);
-    if (!error && data) setCloudSavefiles(data as CloudSavefile[]);
-  }, []);
-
-  const loadCloudSnapshots = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("savefiles")
-      .select("id, user_id, name, created_at, updated_at")
-      .like("name", "_snapshot_%")
-      .order("created_at", { ascending: false })
-      .limit(CLOUD_SNAPSHOT_FETCH_LIMIT);
-    if (error || !data) return;
-
-    const snapshots = data as CloudSavefile[];
-    const { kept, removedIds } = reduceCloudSnapshots(snapshots);
-    if (removedIds.length > 0) {
-      await supabase.from("savefiles").delete().in("id", removedIds);
-    }
-    setCloudSnapshots(kept);
-  }, []);
-
-  function buildCloudPayload(): string {
-    const state = buildPersistedState();
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { savedJsonExports: _stripped, ...cloudState } = state;
-    return JSON.stringify(cloudState);
-  }
-
-  async function saveToCloud(name?: string) {
-    if (!cloudUser) return;
-    setCloudSaveStatus("saving");
-    const saveName = (name && name.trim()) ? name.trim() : `Lagret ${new Date().toLocaleString("nb-NO")}`;
-    const payload = buildCloudPayload();
-    const { error } = await supabase.from("savefiles").insert({
-      user_id: cloudUser.id,
-      name: saveName,
-      data: payload,
-    });
-    if (error) {
-      setCloudSaveStatus("error");
-    } else {
-      setCloudSaveStatus("saved");
-      await loadCloudSavefiles();
-      setTimeout(() => setCloudSaveStatus("idle"), 2500);
-    }
-  }
-
-  async function upsertAutosave() {
-    if (!cloudUser) return;
-    const payload = buildCloudPayload();
-    // Try to update existing _autosave row first
-    const { data: existing } = await supabase
-      .from("savefiles")
-      .select("id")
-      .eq("name", "_autosave")
-      .eq("user_id", cloudUser.id)
-      .maybeSingle();
-    if (existing?.id) {
-      await supabase.from("savefiles").update({ data: payload }).eq("id", existing.id);
-    } else {
-      await supabase.from("savefiles").insert({ user_id: cloudUser.id, name: "_autosave", data: payload });
-    }
-  }
-
-  async function loadCloudSavefile(save: CloudSavefile) {
-    // Fetch data field separately
-    const { data, error } = await supabase.from("savefiles").select("data").eq("id", save.id).single();
-    if (error || !data) { setStatusText("Kunne ikke laste ned skyfil."); return; }
-    openConfirm(`Last inn «${save.name}»? Dette erstatter gjeldende data.`, () => {
-      try {
-        const parsed = JSON.parse((data as { data: string }).data) as Partial<PersistedState>;
-        applyPersistedState(parsed);
-        setStatusText(`Lastet inn «${save.name}» fra skyen.`);
-      } catch {
-        setStatusText("Kunne ikke tolke skyfil.");
-      }
-    });
-  }
-
-  async function deleteCloudSavefile(id: string) {
-    openConfirm("Slett denne lagrede filen fra skyen?", async () => {
-      await supabase.from("savefiles").delete().eq("id", id);
-      setCloudSavefiles((prev) => prev.filter((s) => s.id !== id));
-    });
-  }
-
-  async function renameCloudSavefile(id: string, newName: string) {
-    if (!newName.trim()) return;
-    const { error } = await supabase.from("savefiles").update({ name: newName.trim() }).eq("id", id);
-    if (!error) {
-      setCloudSavefiles((prev) => prev.map((s) => s.id === id ? { ...s, name: newName.trim() } : s));
-      setRenamingCloudId(null);
-      setRenameValue("");
-    }
-  }
-
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -2270,41 +2063,6 @@ export default function Home() {
       setIsStorageHydrated(true);
     }
   }, []);
-
-  // ── Supabase auth listener ─────────────────────────────────────────────────
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const recoveryMarker = `${window.location.hash}${window.location.search}`;
-      if (recoveryMarker.includes("type=recovery")) {
-        setCloudRecoveryMode(true);
-        setCloudLoginMode("password");
-        setCloudPasswordMode("signin");
-      }
-    }
-
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setCloudUser(session?.user ?? null);
-      if (session?.user) { loadCloudSavefiles(); loadCloudSnapshots(); }
-    });
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "PASSWORD_RECOVERY") {
-        setCloudRecoveryMode(true);
-        setCloudLoginMode("password");
-        setCloudPasswordMode("signin");
-        setCloudAuthStatus("idle");
-        setCloudAuthError("");
-        setCloudAuthSuccessMessage("");
-      } else if (event === "SIGNED_OUT") {
-        setCloudRecoveryMode(false);
-        setCloudRecoveryPassword("");
-        setCloudRecoveryPasswordConfirm("");
-      }
-      setCloudUser(session?.user ?? null);
-      if (session?.user) { loadCloudSavefiles(); loadCloudSnapshots(); }
-      else { setCloudSavefiles([]); setCloudSnapshots([]); }
-    });
-    return () => subscription.unsubscribe();
-  }, [loadCloudSavefiles, loadCloudSnapshots]);
 
   useEffect(() => {
     if (!isStorageHydrated) {
@@ -2383,56 +2141,6 @@ export default function Home() {
     placementWarningSummary,
     lastGenerateResponse,
   ]);
-
-  // ── Autosave to cloud (debounced 8s) ──────────────────────────────────────
-  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (!cloudUser || !isStorageHydrated) return;
-    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
-    autosaveTimerRef.current = setTimeout(() => { upsertAutosave(); }, 8000);
-    return () => { if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cloudUser, isStorageHydrated, subjects, teachers, meetings, rooms, sportsHalls, classes, timeslots, weekCalendarSetups, blocks, schedule]);
-
-  // ── Periodic autosave snapshot to Supabase (every 20 min) ──────────────────
-  const periodicAutosaveIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  useEffect(() => {
-    if (!isStorageHydrated) return;
-    if (periodicAutosaveIntervalRef.current) clearInterval(periodicAutosaveIntervalRef.current);
-    periodicAutosaveIntervalRef.current = setInterval(async () => {
-      if (!cloudUser) return;
-
-      const { data: existingSnapshots, error } = await supabase
-        .from("savefiles")
-        .select("id, user_id, name, created_at, updated_at")
-        .like("name", "_snapshot_%")
-        .order("created_at", { ascending: false })
-        .limit(CLOUD_SNAPSHOT_FETCH_LIMIT);
-      if (error) {
-        return;
-      }
-
-      const snapshots = (existingSnapshots as CloudSavefile[] | null) ?? [];
-      const newestSnapshot = snapshots[0];
-      const newestSnapshotAt = newestSnapshot ? Date.parse(newestSnapshot.created_at) : Number.NaN;
-      if (Number.isFinite(newestSnapshotAt) && Date.now() - newestSnapshotAt < CLOUD_SNAPSHOT_INTERVAL_MS) {
-        const { kept, removedIds } = reduceCloudSnapshots(snapshots);
-        if (removedIds.length > 0) {
-          await supabase.from("savefiles").delete().in("id", removedIds);
-        }
-        setCloudSnapshots(kept);
-        return;
-      }
-
-      const now = new Date();
-      const snapName = `_snapshot_${now.toISOString()}`;
-      const payload = buildCloudPayload();
-      await supabase.from("savefiles").insert({ user_id: cloudUser.id, name: snapName, data: payload });
-      await loadCloudSnapshots();
-    }, CLOUD_SNAPSHOT_INTERVAL_MS);
-    return () => { if (periodicAutosaveIntervalRef.current) clearInterval(periodicAutosaveIntervalRef.current); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isStorageHydrated, cloudUser, loadCloudSnapshots]);
 
   useEffect(() => {
     if (!isStorageHydrated) {
@@ -7860,16 +7568,6 @@ export default function Home() {
         <div className="hero-title-row">
           <h1>Timeplanlegger - St. Svithun vgs</h1>
           <div style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "nowrap", flexShrink: 0 }}>
-            {cloudUser && (
-              <button
-                type="button"
-                className="secondary"
-                style={{ fontSize: "0.82rem", whiteSpace: "nowrap" }}
-                onClick={() => { setSaveNameInput(`Lagret ${new Date().toLocaleString("nb-NO")}`); setSaveNameModalOpen(true); }}
-              >
-                Lagre ny fil
-              </button>
-            )}
             <button
               type="button"
               className="secondary"
@@ -7909,289 +7607,12 @@ export default function Home() {
 
       {activeTab === "files" && (
       <section className="grid">
-
-        {/* ── Cloud save panel ──────────────────────────────────────────── */}
         <article className="card" style={{ gridColumn: "1 / -1" }}>
-          <h2>Skylagring</h2>
-
-          {cloudRecoveryMode ? (
-            <div style={{ maxWidth: "360px" }}>
-              <p style={{ marginTop: 0 }}>
-                Skriv inn nytt passord for kontoen din. Denne visningen åpnes fra lenken du fikk på e-post.
-              </p>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (cloudRecoveryPassword.length < 6) {
-                    setCloudAuthStatus("error");
-                    setCloudAuthError("Passordet må være minst 6 tegn.");
-                    setCloudAuthSuccessMessage("");
-                    return;
-                  }
-                  if (cloudRecoveryPassword !== cloudRecoveryPasswordConfirm) {
-                    setCloudAuthStatus("error");
-                    setCloudAuthError("Passordene er ikke like.");
-                    setCloudAuthSuccessMessage("");
-                    return;
-                  }
-                  updateRecoveredPassword(cloudRecoveryPassword);
-                }}
-                style={{ display: "flex", flexDirection: "column", gap: "8px" }}
-              >
-                <input
-                  type="password"
-                  placeholder="Nytt passord"
-                  value={cloudRecoveryPassword}
-                  onChange={(e) => setCloudRecoveryPassword(e.target.value)}
-                  required
-                  disabled={cloudAuthStatus === "sending"}
-                />
-                <input
-                  type="password"
-                  placeholder="Gjenta nytt passord"
-                  value={cloudRecoveryPasswordConfirm}
-                  onChange={(e) => setCloudRecoveryPasswordConfirm(e.target.value)}
-                  required
-                  disabled={cloudAuthStatus === "sending"}
-                />
-                <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                  <button type="submit" disabled={cloudAuthStatus === "sending"}>
-                    {cloudAuthStatus === "sending" ? "Oppdaterer…" : "Oppdater passord"}
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary"
-                    style={{ fontSize: "0.8rem" }}
-                    onClick={() => {
-                      setCloudRecoveryMode(false);
-                      setCloudRecoveryPassword("");
-                      setCloudRecoveryPasswordConfirm("");
-                      setCloudAuthStatus("idle");
-                      setCloudAuthError("");
-                      setCloudAuthSuccessMessage("");
-                    }}
-                  >
-                    Avbryt
-                  </button>
-                </div>
-              </form>
-              {cloudAuthStatus === "sent" && cloudAuthSuccessMessage && (
-                <p style={{ color: "green", marginTop: "8px" }}>{cloudAuthSuccessMessage}</p>
-              )}
-              {cloudAuthStatus === "error" && (
-                <p style={{ color: "red", marginTop: "8px" }}>{cloudAuthError}</p>
-              )}
-            </div>
-          ) : !cloudUser ? (
-            /* Login form */
-            <div>
-              {/* Mode tabs */}
-              <div style={{ display: "flex", gap: "6px", marginBottom: "14px" }}>
-                <button
-                  type="button"
-                  className={cloudLoginMode === "password" ? "" : "secondary"}
-                  style={{ fontSize: "0.85rem" }}
-                  onClick={() => { setCloudLoginMode("password"); setCloudAuthStatus("idle"); setCloudAuthError(""); setCloudAuthSuccessMessage(""); }}
-                >
-                  Brukernavn/passord
-                </button>
-                <button
-                  type="button"
-                  className={cloudLoginMode === "magic" ? "" : "secondary"}
-                  style={{ fontSize: "0.85rem" }}
-                  onClick={() => { setCloudLoginMode("magic"); setCloudAuthStatus("idle"); setCloudAuthError(""); setCloudAuthSuccessMessage(""); }}
-                >
-                  Magisk lenke (e-post)
-                </button>
-              </div>
-
-              {cloudLoginMode === "password" ? (
-                /* Password login */
-                <div>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (cloudPasswordMode === "signin") {
-                        signInWithPassword(cloudEmail, cloudPassword);
-                      } else {
-                        signUpWithPassword(cloudEmail, cloudPassword);
-                      }
-                    }}
-                    style={{ display: "flex", flexDirection: "column", gap: "8px", maxWidth: "360px" }}
-                  >
-                    <input
-                      type="email"
-                      placeholder="din@epost.no"
-                      value={cloudEmail}
-                      onChange={(e) => setCloudEmail(e.target.value)}
-                      required
-                      disabled={cloudAuthStatus === "sending"}
-                    />
-                    <input
-                      type="password"
-                      placeholder="Passord"
-                      value={cloudPassword}
-                      onChange={(e) => setCloudPassword(e.target.value)}
-                      required
-                      disabled={cloudAuthStatus === "sending"}
-                    />
-                    <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                      <button type="submit" disabled={cloudAuthStatus === "sending"}>
-                        {cloudAuthStatus === "sending" ? "Venter…" : cloudPasswordMode === "signin" ? "Logg inn" : "Opprett konto"}
-                      </button>
-                      {cloudPasswordMode === "signin" && (
-                        <button
-                          type="button"
-                          className="secondary"
-                          style={{ fontSize: "0.8rem" }}
-                          onClick={() => sendPasswordResetEmail(cloudEmail)}
-                          disabled={cloudAuthStatus === "sending" || !cloudEmail.trim()}
-                        >
-                          Glemt passord?
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="secondary"
-                        style={{ fontSize: "0.8rem" }}
-                        onClick={() => { setCloudPasswordMode(cloudPasswordMode === "signin" ? "signup" : "signin"); setCloudAuthStatus("idle"); setCloudAuthError(""); setCloudAuthSuccessMessage(""); }}
-                      >
-                        {cloudPasswordMode === "signin" ? "Ny bruker? Opprett konto" : "Har konto? Logg inn"}
-                      </button>
-                    </div>
-                  </form>
-                  {cloudAuthStatus === "sent" && cloudAuthSuccessMessage && (
-                    <p style={{ color: "green", marginTop: "8px" }}>
-                      {cloudAuthSuccessMessage}
-                    </p>
-                  )}
-                  {cloudAuthStatus === "error" && (
-                    <p style={{ color: "red", marginTop: "8px" }}>{cloudAuthError}</p>
-                  )}
-                </div>
-              ) : (
-                /* Magic link */
-                <div>
-                  <p style={{ marginTop: 0 }}>Ingen passord nødvendig — du mottar en innloggingslenke på e-post.</p>
-                  <form
-                    onSubmit={(e) => { e.preventDefault(); sendMagicLink(cloudEmail); }}
-                    style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}
-                  >
-                    <input
-                      type="email"
-                      placeholder="din@epost.no"
-                      value={cloudEmail}
-                      onChange={(e) => setCloudEmail(e.target.value)}
-                      required
-                      style={{ flex: "1 1 200px" }}
-                      disabled={cloudAuthStatus === "sending" || cloudAuthStatus === "sent"}
-                    />
-                    <button type="submit" disabled={cloudAuthStatus === "sending" || cloudAuthStatus === "sent"}>
-                      {cloudAuthStatus === "sending" ? "Sender…" : "Send innloggingslenke"}
-                    </button>
-                  </form>
-                  {cloudAuthStatus === "sent" && cloudAuthSuccessMessage && (
-                    <p style={{ color: "green", marginTop: "8px" }}>
-                      {cloudAuthSuccessMessage}
-                    </p>
-                  )}
-                  {cloudAuthStatus === "error" && (
-                    <p style={{ color: "red", marginTop: "8px" }}>{cloudAuthError}</p>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : (
-            /* Logged in */
-            <div>
-              <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap", marginBottom: "14px" }}>
-                <span style={{ fontSize: "0.9rem" }}>Logget inn som <strong>{cloudUser.email}</strong></span>
-                <button type="button" className="secondary" onClick={signOutCloud} style={{ fontSize: "0.8rem" }}>Logg ut</button>
-                <button
-                  type="button"
-                  onClick={() => { setSaveNameInput(`Lagret ${new Date().toLocaleString("nb-NO")}`); setSaveNameModalOpen(true); }}
-                  disabled={cloudSaveStatus === "saving"}
-                  style={{ fontSize: "0.9rem" }}
-                >
-                  {cloudSaveStatus === "saving" ? "Lagrer…" : cloudSaveStatus === "saved" ? "Lagret ✓" : "Lagre ny fil"}
-                </button>
-                {cloudSaveStatus === "error" && <span style={{ color: "red", fontSize: "0.85rem" }}>Feil ved lagring</span>}
-              </div>
-
-              {cloudLoading ? (
-                <p>Laster skyfiler…</p>
-              ) : cloudSavefiles.length === 0 ? (
-                <p style={{ color: "#777" }}>Ingen lagrede filer ennå.</p>
-              ) : (
-                <div className="list">
-                  {cloudSavefiles.map((save) => (
-                    <div key={save.id} className="item" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                      <div style={{ flex: "1 1 180px", minWidth: 0, display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
-                        {renamingCloudId === save.id ? (
-                          <form
-                            onSubmit={(e) => { e.preventDefault(); renameCloudSavefile(save.id, renameValue); }}
-                            style={{ display: "flex", gap: "5px", alignItems: "center", flex: 1, minWidth: 0 }}
-                          >
-                            <input
-                              autoFocus
-                              value={renameValue}
-                              onChange={(e) => setRenameValue(e.target.value)}
-                              onKeyDown={(e) => { if (e.key === "Escape") setRenamingCloudId(null); }}
-                              style={{ flex: 1, minWidth: 0, fontSize: "0.82rem", padding: "2px 6px", marginBottom: 0 }}
-                            />
-                            <button type="submit" style={{ width: "36px", flexShrink: 0, fontSize: "0.75rem", padding: "2px 0" }}>OK</button>
-                            <button type="button" className="secondary" style={{ width: "24px", flexShrink: 0, fontSize: "0.8rem", padding: "2px 0", lineHeight: 1 }} onClick={() => setRenamingCloudId(null)}>✕</button>
-                          </form>
-                        ) : (
-                          <>
-                            <strong style={{ whiteSpace: "nowrap" }}>{save.name === "_autosave" ? "⏱ Autosave" : save.name}</strong>
-                            {save.name !== "_autosave" && (
-                              <button
-                                type="button"
-                                title="Gi nytt navn"
-                                onClick={() => { setRenamingCloudId(save.id); setRenameValue(save.name); }}
-                                style={{ background: "none", border: "none", padding: "0 2px", cursor: "pointer", fontSize: "0.78rem", color: "#999", lineHeight: 1, width: "auto", minWidth: 0, textTransform: "none", letterSpacing: 0 }}
-                                onMouseEnter={(e) => { (e.currentTarget as HTMLButtonElement).style.color = "#444"; }}
-                                onMouseLeave={(e) => { (e.currentTarget as HTMLButtonElement).style.color = "#999"; }}
-                              >
-                                ✎
-                              </button>
-                            )}
-                            <span style={{ fontSize: "0.78rem", color: "#5a5a5a", whiteSpace: "nowrap" }}>
-                              {new Date(save.updated_at).toLocaleString("nb-NO")}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", gap: "5px", flexShrink: 0 }}>
-                        <button type="button" className="secondary" style={{ fontSize: "0.78rem", padding: "3px 7px", whiteSpace: "nowrap" }} onClick={() => loadCloudSavefile(save)}>Last inn</button>
-                        <button
-                          type="button"
-                          className="secondary"
-                          style={{ fontSize: "0.78rem", padding: "3px 7px", whiteSpace: "nowrap" }}
-                          onClick={async () => {
-                            const { data, error } = await supabase.from("savefiles").select("data").eq("id", save.id).single();
-                            if (error || !data) { setStatusText("Nedlasting feilet."); return; }
-                            const displayName = save.name === "_autosave" ? "autosave" : save.name;
-                            downloadJsonFile(`${displayName}.json`, (data as { data: string }).data);
-                          }}
-                        >
-                          Eksporter
-                        </button>
-                        <button type="button" className="secondary" style={{ fontSize: "0.78rem", padding: "3px 7px", whiteSpace: "nowrap", color: "#c53030" }} onClick={() => deleteCloudSavefile(save.id)}>Slett</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </article>
-
-        {/* ── Local JSON export/import ─────────────────────────────────── */}
-        <article className="card" style={{ gridColumn: "1 / -1" }}>
-          <h2>Lokal JSON-backup</h2>
-          <p>Eksporter gjeldende arbeidsområdestatus til en JSON-fil på skrivebordet, eller importer en tidligere eksportert fil.</p>
+          <h2>Lagre og åpne filer</h2>
+          <p>
+            Arbeidet lagres automatisk i denne nettleseren på denne maskinen. Eksporter til en fil for å ta
+            sikkerhetskopi eller jobbe videre et annet sted (send filen til deg selv), og importer den der.
+          </p>
 
           <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
             <button type="button" onClick={() => exportCurrentState()}>
@@ -8211,82 +7632,6 @@ export default function Home() {
               style={{ display: "none" }}
               onChange={handleImportJsonChange}
             />
-          </div>
-
-          <div style={{ marginTop: "16px", borderTop: "1px solid #e0e0e0", paddingTop: "12px" }}>
-            <button
-              type="button"
-              className="secondary"
-              style={{ fontSize: "0.85rem", padding: "3px 10px" }}
-              onClick={() => { setPeriodicSnapshotsCollapsed((v) => !v); if (periodicSnapshotsCollapsed && cloudUser) loadCloudSnapshots(); }}
-            >
-              {periodicSnapshotsCollapsed ? "▶" : "▼"} Automatiske øyeblikksbilder ({cloudSnapshots.length}/{MAX_CLOUD_SNAPSHOTS})
-            </button>
-            {!periodicSnapshotsCollapsed && (
-              <div style={{ marginTop: "10px" }}>
-                <p style={{ fontSize: "0.82rem", color: "#555", marginBottom: "8px" }}>
-                  Lagres automatisk hvert {CLOUD_SNAPSHOT_INTERVAL_MINUTES}. minutt til Supabase, med maks ett øyeblikksbilde per 20-minuttersvindu. Klikk «Last inn» for å gjenopprette et øyeblikksbilde.
-                  {!cloudUser && <span style={{ color: "#c53030" }}> (Logg inn for å aktivere.)</span>}
-                </p>
-                {cloudSnapshots.length === 0 ? (
-                  <div style={{ fontSize: "0.85rem", color: "#888" }}>Ingen øyeblikksbilder ennå – første kommer etter {CLOUD_SNAPSHOT_INTERVAL_MINUTES} minutter (krever innlogging).</div>
-                ) : (
-                  <div className="list">
-                    {cloudSnapshots.map((snap) => (
-                      <div key={snap.id} className="item" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                        <div style={{ flex: "1 1 180px", minWidth: 0, display: "flex", alignItems: "baseline", gap: "6px" }}>
-                          <strong style={{ whiteSpace: "nowrap", fontSize: "0.88rem" }}>⏱ {new Date(snap.created_at).toLocaleString("nb-NO")}</strong>
-                        </div>
-                        <div style={{ display: "flex", gap: "5px", flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="secondary"
-                            style={{ fontSize: "0.78rem", padding: "3px 7px", whiteSpace: "nowrap" }}
-                            onClick={() => {
-                              openConfirm("Last inn dette øyeblikksbildet? Gjeldende data erstattes.", async () => {
-                                const { data, error } = await supabase.from("savefiles").select("data").eq("id", snap.id).single();
-                                if (error || !data) { setStatusText("Kunne ikke laste øyeblikksbildet."); return; }
-                                try {
-                                  applyPersistedState(JSON.parse((data as { data: string }).data) as Partial<PersistedState>);
-                                  setStatusText(`Gjenopprettet øyeblikksbilde fra ${new Date(snap.created_at).toLocaleString("nb-NO")}`);
-                                } catch {
-                                  setStatusText("Kunne ikke tolke øyeblikksbildet.");
-                                }
-                              });
-                            }}
-                          >
-                            Last inn
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary"
-                            style={{ fontSize: "0.78rem", padding: "3px 7px", whiteSpace: "nowrap" }}
-                            onClick={async () => {
-                              const { data, error } = await supabase.from("savefiles").select("data").eq("id", snap.id).single();
-                              if (error || !data) { setStatusText("Nedlasting feilet."); return; }
-                              downloadJsonFile(`snapshot-${snap.created_at}.json`, (data as { data: string }).data);
-                            }}
-                          >
-                            Eksporter
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary"
-                            style={{ fontSize: "0.78rem", padding: "3px 7px", whiteSpace: "nowrap", color: "#c53030" }}
-                            onClick={async () => {
-                              await supabase.from("savefiles").delete().eq("id", snap.id);
-                              setCloudSnapshots((prev) => prev.filter((s) => s.id !== snap.id));
-                            }}
-                          >
-                            Slett
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
           </div>
         </article>
       </section>
@@ -14514,39 +13859,6 @@ export default function Home() {
               >
                 Lagre
               </button>
-            </div>
-          </div>
-        </div>
-      )}
-      {saveNameModalOpen && (
-        <div style={{
-          position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", zIndex: 1000,
-          display: "flex", alignItems: "center", justifyContent: "center",
-        }}
-          onClick={(e) => { if (e.target === e.currentTarget) setSaveNameModalOpen(false); }}
-        >
-          <div style={{
-            background: "#fff", borderRadius: "10px", padding: "28px 32px", minWidth: "340px",
-            boxShadow: "0 8px 32px rgba(0,0,0,0.18)", display: "flex", flexDirection: "column", gap: "16px",
-          }}>
-            <h3 style={{ margin: 0, fontSize: "1.1rem" }}>Lagre ny fil</h3>
-            <label style={{ fontSize: "0.9rem", display: "flex", flexDirection: "column", gap: "6px" }}>
-              Filnavn
-              <input
-                autoFocus
-                type="text"
-                value={saveNameInput}
-                onChange={(e) => setSaveNameInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") { setSaveNameModalOpen(false); saveToCloud(saveNameInput); }
-                  if (e.key === "Escape") setSaveNameModalOpen(false);
-                }}
-                style={{ fontSize: "0.95rem", padding: "7px 10px", borderRadius: "6px", border: "1px solid #ccc" }}
-              />
-            </label>
-            <div style={{ display: "flex", gap: "10px", justifyContent: "flex-end" }}>
-              <button type="button" className="secondary" onClick={() => setSaveNameModalOpen(false)}>Avbryt</button>
-              <button type="button" onClick={() => { setSaveNameModalOpen(false); saveToCloud(saveNameInput); }}>Lagre</button>
             </div>
           </div>
         </div>
