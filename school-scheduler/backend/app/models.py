@@ -28,6 +28,10 @@ class Subject(BaseModel):
     prefer_double_lesson: Optional[bool] = None
     # Allows one single-week lesson even for even hours, e.g. 6x45 as 7x45 + 5x45.
     allow_uneven_weeks: bool = False
+    # Starred teacher (with several teachers): must be free; the others join when they can.
+    primary_teacher_id: Optional[str] = None
+    # "Delingstime": try one extra 45 min per week on top of sessions_per_week; dropped if it doesn't fit.
+    split_lesson: bool = False
 
 
 class Teacher(BaseModel):
@@ -49,7 +53,15 @@ class Meeting(BaseModel):
     id: str
     name: str
     timeslot_id: str
+    # All slots of the meeting; older files only have timeslot_id.
+    timeslot_ids: List[str] = Field(default_factory=list)
     teacher_assignments: List[MeetingTeacherAssignment] = Field(default_factory=list)
+    # "hard": lessons never use the room then; "soft": lessons may take it if no other room fits.
+    room_id: Optional[str] = None
+    room_lock: Literal["hard", "soft"] = "hard"
+
+    def slot_ids(self) -> List[str]:
+        return list(dict.fromkeys(self.timeslot_ids or [self.timeslot_id]))
 
 
 class Class(BaseModel):
@@ -166,12 +178,18 @@ class TeacherSwap(BaseModel):
     teachers_b: List[str]
     hours_a: int
     hours_b: int
+    # Block names when the subjects are block subjects (no classes of their own).
+    block_a: Optional[str] = None
+    block_b: Optional[str] = None
 
 
 class TeacherSwapSuggestion(BaseModel):
     swaps: List[TeacherSwap]
     missing_units: int
     gained_units: int
+    # Optional "delingstime" units still missing / gained.
+    missing_extra_units: int = 0
+    gained_extra_units: int = 0
     tail_lessons: int
     excluded_slot_lessons: int
     proven: bool
@@ -181,6 +199,7 @@ class TeacherSwapResponse(BaseModel):
     status: Literal["suggestions", "no_help", "nothing_missing", "no_candidates", "failed"]
     message: str
     baseline_missing_units: int = 0
+    baseline_missing_extra_units: int = 0
     # Fewest missing units possible with any swaps (None if not proven).
     best_possible_missing_units: Optional[int] = None
     suggestions: List[TeacherSwapSuggestion] = Field(default_factory=list)

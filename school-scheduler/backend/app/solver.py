@@ -383,6 +383,7 @@ def _assign_rooms_to_schedule(
     data: ScheduleRequest,
     subjects_by_id: Dict[str, Subject],
     class_to_base_room: Dict[str, str],
+    blocked_rooms: List[Tuple[str | None, str, Tuple[int, int], str, bool]] | None = None,
 ) -> List[ScheduledItem]:
     """
     Assign rooms to scheduled items with the following priorities:
@@ -560,6 +561,19 @@ def _assign_rooms_to_schedule(
                 (_item_span_minutes(preset_item), preset_item.room_id)
             )
 
+    # Meeting rooms (week, day) -> [(span, room, soft)]: never used, soft ones only as last resort.
+    meeting_blocks: Dict[Tuple[str | None, str], List[Tuple[Tuple[int, int], str, bool]]] = defaultdict(list)
+    for block_week, block_day, block_span, block_room, block_soft in blocked_rooms or []:
+        meeting_blocks[(block_week, block_day.lower())].append((block_span, block_room, block_soft))
+
+    def _meeting_rooms_at(item: ScheduledItem, soft_only: bool = False) -> Set[str]:
+        span = _item_span_minutes(item)
+        return {
+            room
+            for other, room, soft in meeting_blocks.get((item.week_type, (item.day or "").lower()), [])
+            if other[0] < span[1] and span[0] < other[1] and (soft or not soft_only)
+        }
+
     for (timeslot_id, week_type) in ordered_slot_keys:
         items = items_by_slot[(timeslot_id, week_type)]
 
@@ -616,6 +630,8 @@ def _assign_rooms_to_schedule(
                 for other_span, room in day_room_spans
                 if other_span[0] < item_span_minutes[1] and item_span_minutes[0] < other_span[1]
             }
+            lesson_rooms = set(used_rooms)
+            used_rooms |= _meeting_rooms_at(item)
             is_sports_only = item.subject_id in sports_only_subject_ids
 
             preferred_rooms, mode = _room_policy_for_item(item, subject)
@@ -767,6 +783,12 @@ def _assign_rooms_to_schedule(
                         item.timeslot_id,
                     )
 
+            if not assigned_room_id and not is_sports_only:
+                assigned_room_id = next(
+                    (r for r in sorted(_meeting_rooms_at(item, soft_only=True)) if r not in lesson_rooms),
+                    None,
+                )
+
             if assigned_room_id:
                 if not item.room_id:
                     day_room_spans.append((item_span_minutes, assigned_room_id))
@@ -883,6 +905,8 @@ def _assign_rooms_to_schedule(
                 for slot_idx in slot_indexes
                 if result_items[slot_idx].room_id
             }
+            meeting_here = _meeting_rooms_at(item)
+            used_rooms |= meeting_here
 
             free_preferred = [room_id for room_id in preferred_set if room_id not in used_rooms]
             if free_preferred:
@@ -924,6 +948,7 @@ def _assign_rooms_to_schedule(
                     room_id
                     for room_id in room_ids_ordered
                     if room_id not in used_without_occupant
+                    and room_id not in meeting_here
                     and room_id != preferred_room_id
                     and (room_id in sports_hall_ids) == occupant_is_sports
                 ]
@@ -1032,6 +1057,8 @@ def _assign_rooms_to_schedule(
                 for slot_idx in slot_indexes
                 if result_items[slot_idx].room_id
             }
+            meeting_here = _meeting_rooms_at(target_item)
+            used_rooms |= meeting_here
 
             mirrored = False
 
@@ -1079,6 +1106,7 @@ def _assign_rooms_to_schedule(
                     room_id
                     for room_id in room_ids_ordered
                     if room_id not in used_without_occupant
+                    and room_id not in meeting_here
                     and room_id != preferred_room_id
                     and (room_id in sports_hall_ids) == occupant_is_sports
                 ]

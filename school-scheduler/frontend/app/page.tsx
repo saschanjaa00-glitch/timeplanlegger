@@ -28,6 +28,10 @@ type Subject = {
   prefer_double_lesson?: boolean;
   // Even hours may be split unevenly over A/B weeks, e.g. 7x45 + 5x45 instead of 6x45 + 6x45
   allow_uneven_weeks?: boolean;
+  // Starred teacher when several teach the group: must fit; the others join when they can
+  primary_teacher_id?: string;
+  // "Delingstime": one extra 45 min per week on top of sessions_per_week, placed if possible
+  split_lesson?: boolean;
 };
 
 type Teacher = {
@@ -52,6 +56,9 @@ type Meeting = {
   timeslot_id: string;           // kept for backwards compat / solver; equals timeslot_ids[0]
   timeslot_ids: string[];        // canonical multi-slot array
   teacher_assignments: MeetingTeacherAssignment[];
+  room_id?: string;
+  // "hard": no lessons in the room then; "soft": lessons may take it if no other room fits
+  room_lock?: "hard" | "soft";
 };
 
 type SchoolClass = {
@@ -135,6 +142,8 @@ type MeetingFormState = {
   name: string;
   timeslot_ids: string[];
   teacher_modes: Record<string, "preferred" | "unavailable">;
+  room_id: string;
+  room_lock: "hard" | "soft";
 };
 
 type ScheduledItem = {
@@ -174,12 +183,17 @@ type TeacherSwap = {
   teachers_b: string[];
   hours_a: number;
   hours_b: number;
+  // Block names when the subjects are block subjects
+  block_a?: string | null;
+  block_b?: string | null;
 };
 
 type TeacherSwapSuggestion = {
   swaps: TeacherSwap[];
   missing_units: number;
   gained_units: number;
+  missing_extra_units: number;
+  gained_extra_units: number;
   tail_lessons: number;
   excluded_slot_lessons: number;
   proven: boolean;
@@ -189,6 +203,7 @@ type TeacherSwapResponse = {
   status: "suggestions" | "no_help" | "nothing_missing" | "no_candidates" | "failed";
   message: string;
   baseline_missing_units: number;
+  baseline_missing_extra_units?: number;
   best_possible_missing_units?: number | null;
   suggestions: TeacherSwapSuggestion[];
   tested: number;
@@ -692,6 +707,10 @@ function isLocalPage(): boolean {
 }
 
 function getApiBaseCandidates(): string[] {
+  // Desktop zip build: the backend serves this page, so the API has the same address.
+  if (process.env.NEXT_PUBLIC_API_SAME_ORIGIN === "1" && typeof window !== "undefined") {
+    return [window.location.origin];
+  }
   // Served from localhost: always use the local backend.
   if (isLocalPage()) return LOCAL_SOLVER_URLS;
   // Deployed: the configured backend URL (NEXT_PUBLIC_BACKEND_URL), optionally preceded by this PC's solver.
@@ -978,6 +997,10 @@ function normalizeSubject(subject: Partial<Subject>): Subject {
     room_requirement_mode: subject.room_requirement_mode === "once_per_week" ? "once_per_week" : "always",
     prefer_double_lesson: typeof subject.prefer_double_lesson === "boolean" ? subject.prefer_double_lesson : undefined,
     allow_uneven_weeks: subject.allow_uneven_weeks === true ? true : undefined,
+    primary_teacher_id: typeof subject.primary_teacher_id === "string" && subject.primary_teacher_id
+      ? subject.primary_teacher_id
+      : undefined,
+    split_lesson: subject.split_lesson === true ? true : undefined,
   };
 }
 
@@ -1048,6 +1071,8 @@ function normalizeMeeting(meeting: Partial<Meeting>): Meeting {
     timeslot_id: timeslotIds[0] ?? "",
     timeslot_ids: timeslotIds,
     teacher_assignments: assignments,
+    room_id: typeof meeting.room_id === "string" && meeting.room_id ? meeting.room_id : undefined,
+    room_lock: meeting.room_lock === "soft" ? "soft" : "hard",
   };
 }
 
@@ -1581,6 +1606,8 @@ export default function Home() {
     name: "",
     timeslot_ids: [],
     teacher_modes: {},
+    room_id: "",
+    room_lock: "hard",
   });
   const [editingMeetingId, setEditingMeetingId] = useState<string | null>(null);
   const [expandedMeetings, setExpandedMeetings] = useState<Set<string>>(new Set());
@@ -1618,7 +1645,10 @@ export default function Home() {
 
   const [showUltrawideTimeline, setShowUltrawideTimeline] = useState(true);
   const [hoveredTimelineEventKey, setHoveredTimelineEventKey] = useState<string | null>(null);
+  // "subject:<id>" or "block:<id>"; every event carrying that key is highlighted.
   const [hoveredTimelineSubjectId, setHoveredTimelineSubjectId] = useState<string | null>(null);
+  const [cursorTipLines, setCursorTipLines] = useState<string[] | null>(null);
+  const cursorTipRef = useRef<HTMLDivElement>(null);
   const [expandedTimelineEventKey, setExpandedTimelineEventKey] = useState<string | null>(null);
   const [redigerDropTargetDay, setRedigerDropTargetDay] = useState<string | null>(null);
   const [redigerWeekView, setRedigerWeekView] = useState<WeekView>("both");
@@ -1712,7 +1742,6 @@ export default function Home() {
   const jsonFileRef = useRef<HTMLInputElement>(null);
   const generationRunRef = useRef(0);
   // Request body of the last generation; the teacher-swap search reuses it.
-  const lastGeneratePayloadRef = useRef<string | null>(null);
   const generationPopupAutoHideRef = useRef<number | null>(null);
   const generationProgressIntervalRef = useRef<number | null>(null);
   const generationScoreIntervalRef = useRef<number | null>(null);
@@ -2611,6 +2640,8 @@ export default function Home() {
       name: "",
       timeslot_ids: [],
       teacher_modes: {},
+      room_id: "",
+      room_lock: "hard",
     });
     setEditingMeetingId(null);
     setMeetingTeacherSearchQuery("");
@@ -2678,6 +2709,8 @@ export default function Home() {
       teacher_modes: Object.fromEntries(
         meeting.teacher_assignments.map((assignment) => [assignment.teacher_id, assignment.mode])
       ) as Record<string, "preferred" | "unavailable">,
+      room_id: meeting.room_id ?? "",
+      room_lock: meeting.room_lock === "soft" ? "soft" : "hard",
     });
     setStatusText(`Redigerer møte ${meeting.name}.`);
   }
@@ -2702,6 +2735,8 @@ export default function Home() {
       setStatusText("En eller flere tidsluker er ugyldige.");
       return;
     }
+    const roomId = rooms.some((room) => room.id === meetingForm.room_id) ? meetingForm.room_id : undefined;
+    const roomLock = meetingForm.room_lock;
     if (editingMeetingId) {
       setMeetings((prev) => prev.map((meeting) => (
         meeting.id === editingMeetingId
@@ -2711,6 +2746,8 @@ export default function Home() {
               timeslot_id: timeslotIds[0],
               timeslot_ids: timeslotIds,
               teacher_assignments: teacherAssignments,
+              room_id: roomId,
+              room_lock: roomLock,
             }
           : meeting
       )));
@@ -2728,6 +2765,8 @@ export default function Home() {
         timeslot_id: timeslotIds[0],
         timeslot_ids: timeslotIds,
         teacher_assignments: teacherAssignments,
+        room_id: roomId,
+        room_lock: roomLock,
       },
     ]);
     setStatusText(`La til møte ${name}.`);
@@ -3241,6 +3280,13 @@ export default function Home() {
     updateSubjectCard(subject.id, {
       teacher_id: nextTeacherIds[0] ?? "",
       teacher_ids: nextTeacherIds,
+      primary_teacher_id: subject.primary_teacher_id === teacherIdToRemove ? undefined : subject.primary_teacher_id,
+    });
+  }
+
+  function togglePrimaryTeacher(subject: Subject, teacherId: string) {
+    updateSubjectCard(subject.id, {
+      primary_teacher_id: subject.primary_teacher_id === teacherId ? undefined : teacherId,
     });
   }
 
@@ -3276,10 +3322,57 @@ export default function Home() {
       : "";
     return { unplacedStatusDetails: details, unplacedStatusSummary: summary };
   }, [lastGenerateResponse, schedule, subjects, timeslots, blockLinkedSubjectIdsForWarning, teacherNameById, enableAlternatingWeeks]);
+  // Cautions are persisted with the schedule, so this survives page reloads.
+  const missingSplitLessonCautions = cautionsList.filter((msg) => msg.includes("delingstimen fikk ikke plass"));
 
   const roomNameById = useMemo(() => {
     return Object.fromEntries(displayRoomOptions.map((room) => [room.id, room.name])) as Record<string, string>;
   }, [displayRoomOptions]);
+
+  // Planned minutes per subject in week A and B (a lesson without week type counts in both).
+  const subjectWeekMinutes = useMemo(() => {
+    const minutesBySubject = new Map<string, { A: number; B: number }>();
+    for (const item of schedule) {
+      const ts = timeslotById[item.timeslot_id];
+      const start = toMinutes(item.start_time ?? ts?.start_time);
+      const end = toMinutes(item.end_time ?? ts?.end_time);
+      if (start === Number.MAX_SAFE_INTEGER || end === Number.MAX_SAFE_INTEGER || end <= start) {
+        continue;
+      }
+      const entry = minutesBySubject.get(item.subject_id) ?? { A: 0, B: 0 };
+      if (item.week_type !== "B") entry.A += end - start;
+      if (item.week_type !== "A") entry.B += end - start;
+      minutesBySubject.set(item.subject_id, entry);
+    }
+    return minutesBySubject;
+  }, [schedule, timeslotById]);
+
+  function subjectHoverLines(subjectId: string, weekType?: "A" | "B"): string[] {
+    const subject = subjects.find((s) => s.id === subjectId);
+    const required = Math.max(0, Number(subject?.sessions_per_week || 0)) * 45;
+    const placed = subjectWeekMinutes.get(subjectId) ?? { A: 0, B: 0 };
+    // School hours are 45 minutes.
+    const hours = (minutes: number) => (minutes / 45).toLocaleString("nb-NO", { maximumFractionDigits: 1 });
+    const requiredLabel = subject?.split_lesson ? `${hours(required)}+1` : hours(required);
+    const ofRequired = (minutes: number) => `${hours(minutes)} av ${requiredLabel} timer`;
+    const name = subject?.name ?? subjectId;
+    const firstLine = weekType
+      ? `${name}: ${ofRequired(placed[weekType])} (uke ${weekType})`
+      : placed.A === placed.B
+        ? `${name}: ${ofRequired(placed.A)} per uke`
+        : `${name}: uke A ${hours(placed.A)} / uke B ${hours(placed.B)} av ${requiredLabel} timer`;
+    return [firstLine, `Snitt begge uker: ${ofRequired((placed.A + placed.B) / 2)}`];
+  }
+
+  function moveCursorTip(clientX: number, clientY: number) {
+    const tip = cursorTipRef.current;
+    if (!tip) {
+      return;
+    }
+    const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - tip.offsetWidth - 8));
+    const y = Math.max(8, Math.min(clientY + 16, window.innerHeight - tip.offsetHeight - 8));
+    tip.style.transform = `translate(${x}px, ${y}px)`;
+  }
 
   const classSubjectsById = useMemo(() => {
     const grouped: Record<string, Subject[]> = {};
@@ -6508,30 +6601,7 @@ export default function Home() {
     setStatusText(`Slettet fag og ${toRemove.size - 1} klasseilordning(er).`);
   }
 
-  async function generateSchedule(options: { continueFrom?: ScheduledItem[] } = {}) {
-    const continueFrom = options.continueFrom ?? [];
-    const runId = generationRunRef.current + 1;
-    generationRunRef.current = runId;
-    generationStartedAtRef.current = Date.now();
-    setLoading(true);
-    const startStatus = continueFrom.length > 0
-      ? `Fortsetter søket fra forrige timeplan (kjøring ${runId})...`
-      : `Genererer timeplan ${runId}...`;
-    setStatusText(startStatus);
-    openGenerationPopup("running", startStatus, runId);
-    setGenerationPhase("Fase 1/4: Forbereder inndata...");
-    startGenerationProgressTicker();
-    setPlacementWarningDetails([]);
-    setPlacementWarningSummary("");
-    setLastGenerateResponse(null);
-    setTeacherSwapResult(null);
-    setCautionsList([]);
-    setLastRunMetadata(null);
-    if (continueFrom.length === 0) {
-      setSchedule([]);
-    }
-
-    try {
+  function buildGeneratePayload(continueFrom: ScheduledItem[] = []) {
       const blockReferencedSubjectIds = new Set<string>([
         ...(blocks ?? []).flatMap((block) => block.subject_ids ?? []),
         ...(blocks ?? []).flatMap((block) => (block.subject_entries ?? []).map((entry) => entry.subject_id)),
@@ -6650,6 +6720,34 @@ export default function Home() {
           subject_ids: block.subject_ids ?? [],
         })),
       };
+      return { payload, cleanSubjects };
+  }
+
+  async function generateSchedule(options: { continueFrom?: ScheduledItem[] } = {}) {
+    const continueFrom = options.continueFrom ?? [];
+    const runId = generationRunRef.current + 1;
+    generationRunRef.current = runId;
+    generationStartedAtRef.current = Date.now();
+    setLoading(true);
+    const startStatus = continueFrom.length > 0
+      ? `Fortsetter søket fra forrige timeplan (kjøring ${runId})...`
+      : `Genererer timeplan ${runId}...`;
+    setStatusText(startStatus);
+    openGenerationPopup("running", startStatus, runId);
+    setGenerationPhase("Fase 1/4: Forbereder inndata...");
+    startGenerationProgressTicker();
+    setPlacementWarningDetails([]);
+    setPlacementWarningSummary("");
+    setLastGenerateResponse(null);
+    setTeacherSwapResult(null);
+    setCautionsList([]);
+    setLastRunMetadata(null);
+    if (continueFrom.length === 0) {
+      setSchedule([]);
+    }
+
+    try {
+      const { payload, cleanSubjects } = buildGeneratePayload(continueFrom);
 
       let bodyStr: string;
       // Extra slack beyond the solver limit for room assignment and evaluation.
@@ -6659,7 +6757,6 @@ export default function Home() {
       } catch (err) {
         throw new Error(`Could not serialize payload: ${err instanceof Error ? err.message : String(err)}`);
       }
-      lastGeneratePayloadRef.current = bodyStr;
 
       setGenerationPhase("Fase 2/4: Kobler til backend...");
       // Probe the health endpoint with a short timeout to detect cold-start (Render free tier).
@@ -6791,10 +6888,7 @@ export default function Home() {
   }
 
   async function findTeacherSwaps() {
-    const bodyStr = lastGeneratePayloadRef.current;
-    if (!bodyStr) {
-      return;
-    }
+    const bodyStr = JSON.stringify(buildGeneratePayload().payload);
     setTeacherSwapLoading(true);
     setTeacherSwapResult(null);
     setStatusText("Tester lærerbytter (kan ta et par minutter)...");
@@ -6815,19 +6909,104 @@ export default function Home() {
 
   function applyTeacherSwaps(suggestion: TeacherSwapSuggestion) {
     const newTeachers = new Map<string, string[]>();
+    const newPrimaries = new Map<string, string | undefined>();
+    const primaryById = new Map(subjects.map((subject) => [subject.id, subject.primary_teacher_id]));
     for (const swap of suggestion.swaps) {
       newTeachers.set(swap.subject_a_id, swap.teachers_b);
       newTeachers.set(swap.subject_b_id, swap.teachers_a);
+      newPrimaries.set(swap.subject_a_id, primaryById.get(swap.subject_b_id));
+      newPrimaries.set(swap.subject_b_id, primaryById.get(swap.subject_a_id));
     }
     const count = suggestion.swaps.length;
     openConfirm(`Bytte lærer i ${count} fagpar? Dette endrer lærerne på fagene.`, () => {
       setSubjects((prev) => prev.map((subject) => {
         const teacherIds = newTeachers.get(subject.id);
-        return teacherIds ? { ...subject, teacher_id: teacherIds[0] ?? "", teacher_ids: [...teacherIds] } : subject;
+        return teacherIds
+          ? { ...subject, teacher_id: teacherIds[0] ?? "", teacher_ids: [...teacherIds], primary_teacher_id: newPrimaries.get(subject.id) }
+          : subject;
       }));
+      // Block subjects keep their teachers on the block entries.
+      setBlocks((prev) => prev.map((block) => ({
+        ...block,
+        subject_entries: (block.subject_entries ?? []).map((entry) => {
+          const teacherIds = newTeachers.get(entry.subject_id);
+          return teacherIds ? { ...entry, teacher_id: teacherIds[0] ?? "", teacher_ids: [...teacherIds] } : entry;
+        }),
+      })));
       setTeacherSwapResult(null);
-      setStatusText(`Byttet lærer i ${count} fagpar. Trykk «Generer timeplan» for å lage ny timeplan.`);
+      setStatusText(`Byttet lærer i ${count} fagpar. Timeplanen er ikke oppdatert ennå – trykk «Fortsett søket» for å bygge videre på den med de nye lærerne.`);
     });
+  }
+
+  function renderTeacherSwapSection() {
+    const shortageText = (missing: number, extra: number) => {
+      const parts = [
+        ...(missing > 0 ? [`${missing}x45 min mangler`] : []),
+        ...(extra > 0 ? [`${extra}x45 min delingstime mangler`] : []),
+      ];
+      return parts.length > 0 ? parts.join(" og ") : "alt får plass";
+    };
+    const sideLabel = (classIds: string[], blockName?: string | null) => (
+      classIds.length > 0 ? classIds.map((id) => classNameById[id] ?? id).join(", ") : (blockName ?? "")
+    );
+    return (
+      <div className="teacher-swap-section">
+        <button
+          type="button"
+          className="secondary"
+          style={{ width: "auto" }}
+          onClick={findTeacherSwaps}
+          disabled={teacherSwapLoading || loading}
+          title="Siste utvei: tester om bytte av lærer mellom fag med samme navn (også blokkfag i ulike blokker) gir plass til flere timer og delingstimer. Ingenting endres før du trykker «Bruk»."
+        >
+          {teacherSwapLoading ? "Tester lærerbytter..." : "Finn lærerbytter"}
+        </button>
+        {teacherSwapResult && (
+          <>
+            <p>{teacherSwapResult.message}</p>
+            {teacherSwapResult.suggestions.length > 0 && (
+              <ol>
+                {teacherSwapResult.suggestions.map((suggestion, index) => {
+                  const gains = [
+                    ...(suggestion.gained_units > 0 ? [`+${suggestion.gained_units}x45 min`] : []),
+                    ...(suggestion.gained_extra_units > 0 ? [`+${suggestion.gained_extra_units}x45 min delingstime`] : []),
+                  ];
+                  return (
+                    <li key={suggestion.swaps.map((swap) => `${swap.subject_a_id}-${swap.subject_b_id}`).join("|")}>
+                      <strong>
+                        {index === 0 ? "Best: " : ""}
+                        {shortageText(suggestion.missing_units, suggestion.missing_extra_units)}
+                      </strong>
+                      {` (${gains.join(", ")} med ${suggestion.swaps.length} bytte${suggestion.swaps.length === 1 ? "" : "r"})`}
+                      <ul>
+                        {suggestion.swaps.map((swap) => (
+                          <li key={`${swap.subject_a_id}-${swap.subject_b_id}`}>
+                            {swap.subject_name}:{" "}
+                            {sideLabel(swap.class_a_ids, swap.block_a)}
+                            {" "}({swap.teachers_a.map((id) => teacherNameById[id] ?? id).join(", ")}, {swap.hours_a}x45)
+                            {" ↔ "}
+                            {sideLabel(swap.class_b_ids, swap.block_b)}
+                            {" "}({swap.teachers_b.map((id) => teacherNameById[id] ?? id).join(", ")}, {swap.hours_b}x45)
+                          </li>
+                        ))}
+                      </ul>
+                      <button
+                        type="button"
+                        className="secondary"
+                        style={{ width: "auto" }}
+                        onClick={() => applyTeacherSwaps(suggestion)}
+                      >
+                        Bruk
+                      </button>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </>
+        )}
+      </div>
+    );
   }
 
   const renderSubjectCards = (
@@ -6981,7 +7160,7 @@ export default function Home() {
                 </div>
                 <div
                   className="calendar-field"
-                  title="Dobbelttime = to økter etter hverandre samme dag (time 1+2 eller 3+4). Automatisk gjelder Norsk vg3."
+                  title="Dobbelttime = to økter etter hverandre samme dag (time 1+2 eller 3+4). Automatisk gjelder Norsk vg3, som også kan ha time 2+3 over lunsj (mindre ønsket)."
                 >
                   <label>Dobbelttime</label>
                   <select
@@ -7526,6 +7705,11 @@ export default function Home() {
           </div>
         </div>
       )}
+      <div ref={cursorTipRef} className="cursor-tip" style={{ display: cursorTipLines ? "block" : "none" }} aria-hidden="true">
+        {(cursorTipLines ?? []).map((line, index) => (
+          <div key={index} className={index === 0 ? "cursor-tip-main" : "cursor-tip-sub"}>{line}</div>
+        ))}
+      </div>
       {generationPopup.visible && (
         <div className="generation-popup-overlay" role="status" aria-live="polite" aria-atomic="true">
           <div className={`generation-popup generation-popup-${generationPopup.tone}`}>
@@ -8761,6 +8945,24 @@ export default function Home() {
                               </div>
                               <div
                                 className="faggrupper-units-field"
+                                title={`Delingstime: prøv å legge inn én 45 min ekstra per uke (${subject.sessions_per_week + 1}x45). Faller tilbake til ${subject.sessions_per_week}x45 hvis den ikke får plass.`}
+                              >
+                                <label className="faggrupper-force-label">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(subject.split_lesson)}
+                                    disabled={!isClassCopy}
+                                    onChange={(e) => {
+                                      updateSubjectCard(subject.id, {
+                                        split_lesson: e.target.checked || undefined,
+                                      });
+                                    }}
+                                  />
+                                  Delingstime
+                                </label>
+                              </div>
+                              <div
+                                className="faggrupper-units-field"
                                 title={
                                   isClassCopy && subject.subject_type === "fellesfag"
                                     ? "Koblede kopier med samme navn planlegges i de samme timene."
@@ -8805,8 +9007,23 @@ export default function Home() {
                                   {assignedTeacherIds.length === 0 ? (
                                     <span className="faggrupper-teacher-empty">Ingen lærere</span>
                                   ) : (
-                                    assignedTeacherIds.map((teacherId) => (
+                                    assignedTeacherIds.map((teacherId) => {
+                                      const isPrimary = subject.primary_teacher_id === teacherId;
+                                      return (
                                       <span key={`${subject.id}_${teacherId}`} className="subject-class-chip subject-class-chip-editable faggrupper-teacher-chip">
+                                        {assignedTeacherIds.length > 1 && subject.subject_type === "fellesfag" && (
+                                          <button
+                                            type="button"
+                                            className={`primary-teacher-star${isPrimary ? " active" : ""}`}
+                                            onClick={() => togglePrimaryTeacher(subject, teacherId)}
+                                            aria-pressed={isPrimary}
+                                            title={isPrimary
+                                              ? "Viktigste lærer: timen må passe for denne læreren. Klikk for å fjerne stjernen."
+                                              : "Merk som viktigste lærer: timen planlegges etter denne læreren, de andre er med når de kan."}
+                                          >
+                                            {isPrimary ? "★" : "☆"}
+                                          </button>
+                                        )}
                                         {teacherNameById[teacherId] ?? teacherId}
                                         <button
                                           type="button"
@@ -8817,7 +9034,8 @@ export default function Home() {
                                           x
                                         </button>
                                       </span>
-                                    ))
+                                      );
+                                    })
                                   )}
                                 </div>
                                 <div className="faggrupper-teacher-add-row">
@@ -9654,6 +9872,31 @@ export default function Home() {
                 )
               }
 
+              <label>Rom (valgfritt)</label>
+              <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginBottom: "8px" }}>
+                <select
+                  value={meetingForm.room_id}
+                  onChange={(e) => setMeetingForm((prev) => ({ ...prev, room_id: e.target.value }))}
+                  style={{ width: "auto", minWidth: "160px" }}
+                >
+                  <option value="">Ingen rom</option>
+                  {sortedRooms.map((room) => (
+                    <option key={room.id} value={room.id}>{room.name}</option>
+                  ))}
+                </select>
+                {meetingForm.room_id && (
+                  <select
+                    value={meetingForm.room_lock}
+                    onChange={(e) => setMeetingForm((prev) => ({ ...prev, room_lock: e.target.value === "soft" ? "soft" : "hard" }))}
+                    style={{ width: "auto" }}
+                    title="Låst: rommet brukes aldri til undervisning i møtetiden. Myk: møtet gir fra seg rommet hvis en time ikke får plass ellers."
+                  >
+                    <option value="hard">Låst (hard)</option>
+                    <option value="soft">Kan gis bort ved behov (myk)</option>
+                  </select>
+                )}
+              </div>
+
               <div className="meeting-legend">
                 <span className="meeting-badge available">Tilgjengelig</span>
                 <span className="meeting-badge preferred">Foretrekker opptatt</span>
@@ -9765,6 +10008,9 @@ export default function Home() {
                         <strong>{meeting.name}</strong>
                         <p>
                           {slotLabels || meeting.timeslot_id}
+                          {meeting.room_id
+                            ? ` · Rom ${rooms.find((room) => room.id === meeting.room_id)?.name ?? meeting.room_id} (${meeting.room_lock === "soft" ? "myk" : "låst"})`
+                            : ""}
                         </p>
                       </div>
                       <div className="meeting-item-actions">
@@ -10819,59 +11065,23 @@ export default function Home() {
                   ))}
                 </ul>
 
-                <div className="teacher-swap-section">
-                  <button
-                    type="button"
-                    className="secondary"
-                    style={{ width: "auto" }}
-                    onClick={findTeacherSwaps}
-                    disabled={teacherSwapLoading || loading || !lastGeneratePayloadRef.current}
-                    title="Siste utvei: tester om bytte av lærer mellom fag med samme navn i ulike klasser gir plass til flere timer. Ingenting endres før du trykker «Bruk»."
-                  >
-                    {teacherSwapLoading ? "Tester lærerbytter..." : "Finn lærerbytter"}
-                  </button>
-                  {teacherSwapResult && (
-                    <>
-                      <p>{teacherSwapResult.message}</p>
-                      {teacherSwapResult.suggestions.length > 0 && (
-                        <ol>
-                          {teacherSwapResult.suggestions.map((suggestion, index) => (
-                            <li key={suggestion.swaps.map((swap) => `${swap.subject_a_id}-${swap.subject_b_id}`).join("|")}>
-                              <strong>
-                                {index === 0 ? "Best: " : ""}
-                                {suggestion.missing_units === 0
-                                  ? "alle timer får plass"
-                                  : `${suggestion.missing_units}x45 min mangler fortsatt`}
-                              </strong>
-                              {` (+${suggestion.gained_units}x45 min med ${suggestion.swaps.length} bytte${suggestion.swaps.length === 1 ? "" : "r"})`}
-                              <ul>
-                                {suggestion.swaps.map((swap) => (
-                                  <li key={`${swap.subject_a_id}-${swap.subject_b_id}`}>
-                                    {swap.subject_name}:{" "}
-                                    {swap.class_a_ids.map((id) => classNameById[id] ?? id).join(", ")}
-                                    {" "}({swap.teachers_a.map((id) => teacherNameById[id] ?? id).join(", ")}, {swap.hours_a}x45)
-                                    {" ↔ "}
-                                    {swap.class_b_ids.map((id) => classNameById[id] ?? id).join(", ")}
-                                    {" "}({swap.teachers_b.map((id) => teacherNameById[id] ?? id).join(", ")}, {swap.hours_b}x45)
-                                  </li>
-                                ))}
-                              </ul>
-                              <button
-                                type="button"
-                                className="secondary"
-                                style={{ width: "auto" }}
-                                onClick={() => applyTeacherSwaps(suggestion)}
-                              >
-                                Bruk
-                              </button>
-                            </li>
-                          ))}
-                        </ol>
-                      )}
-                    </>
-                  )}
-                </div>
+                {renderTeacherSwapSection()}
 
+              </div>
+            </details>
+          )}
+          {unplacedStatusDetails.length === 0 && missingSplitLessonCautions.length > 0 && (
+            <details className="status-unplaced-panel" open>
+              <summary>
+                <span>{missingSplitLessonCautions.length} fag mangler delingstime</span>
+                <span className="status-warning-summary-hint">Klikk for å skjule</span>
+              </summary>
+              <div className="status-warning-content">
+                <p>Alle vanlige timer er plassert, men disse delingstimene fikk ikke plass:</p>
+                <ul>
+                  {missingSplitLessonCautions.map((msg) => <li key={msg}>{msg}</li>)}
+                </ul>
+                {renderTeacherSwapSection()}
               </div>
             </details>
           )}
@@ -11076,9 +11286,9 @@ export default function Home() {
                         : row.entries.map((entry, idx) => (
                           <Fragment key={`${row.teacherId}_${entry.kind}_${entry.label}_${entry.subject}_${idx}`}>
                             <span
-                              className={`teacher-filter-summary-item${idx % 2 === 0 ? " alt-emphasis" : ""}${hoveredTimelineSubjectId === entry.subjectId ? " subject-hover-linked" : ""}`}
-                              onMouseEnter={() => setHoveredTimelineSubjectId(entry.subjectId)}
-                              onMouseLeave={() => setHoveredTimelineSubjectId((current) => (current === entry.subjectId ? null : current))}
+                              className={`teacher-filter-summary-item${idx % 2 === 0 ? " alt-emphasis" : ""}${hoveredTimelineSubjectId === `subject:${entry.subjectId}` ? " subject-hover-linked" : ""}`}
+                              onMouseEnter={() => setHoveredTimelineSubjectId(`subject:${entry.subjectId}`)}
+                              onMouseLeave={() => setHoveredTimelineSubjectId((current) => (current === `subject:${entry.subjectId}` ? null : current))}
                             >
                               <span className="teacher-filter-summary-item-index">{idx + 1}</span>
                               {entry.kind}: {entry.label} - {entry.subject}
@@ -11215,6 +11425,8 @@ export default function Home() {
                         key: string;
                         kind: "subject" | "meeting";
                         subjectId?: string;
+                        // First key is the one this event sets on hover; all keys highlight it.
+                        hoverKeys: string[];
                         title: string;
                         weekType?: "A" | "B";
                         isBlockSubject?: boolean;
@@ -11372,6 +11584,9 @@ export default function Home() {
                                 key: `${item.subject_id}_${item.timeslot_id}_${item.week_type ?? "base"}_${classLabel}_${entityId}_${entityRenderIndex}`,
                                 kind: "subject",
                                 subjectId: item.subject_id,
+                                hoverKeys: blockSummaryKey && blockInfo
+                                  ? [`block:${blockInfo.block_id}`]
+                                  : [`subject:${item.subject_id}`, ...(blockInfo ? [`block:${blockInfo.block_id}`] : [])],
                                 title: displayTitle,
                                 weekType: blockInfo ? blockWeekTypeFromDefinition : item.week_type,
                                 isBlockSubject: Boolean(blockInfo),
@@ -11508,6 +11723,7 @@ export default function Home() {
                                   key: `${meeting.id}_${slotId}_${entityId}_${entityRenderIndex}`,
                                   kind: "meeting",
                                   subjectId: undefined,
+                                  hoverKeys: [],
                                   title: meeting.name,
                                   ts,
                                   classLabel: "M\u00f8te",
@@ -11609,8 +11825,7 @@ export default function Home() {
                         const isHovered = hoveredTimelineEventKey === event.key;
                         const isSubjectGroupHovered = Boolean(
                           hoveredTimelineSubjectId &&
-                          event.kind === "subject" &&
-                          event.subjectId === hoveredTimelineSubjectId
+                          event.hoverKeys.includes(hoveredTimelineSubjectId)
                         );
                         const isExpanded = canExpand && expandedTimelineEventKey === event.key;
 
@@ -11682,13 +11897,18 @@ export default function Home() {
                                 }
                                 setExpandedTimelineEventKey((current) => (current === event.key ? null : event.key));
                               }}
-                              onMouseEnter={() => {
+                              onMouseEnter={(e) => {
                                 setHoveredTimelineEventKey(event.key);
-                                setHoveredTimelineSubjectId(event.kind === "subject" ? (event.subjectId ?? null) : null);
+                                setHoveredTimelineSubjectId(event.hoverKeys[0] ?? null);
+                                const showHours = event.kind === "subject" && !event.isBlockSummary && Boolean(event.subjectId);
+                                setCursorTipLines(showHours ? subjectHoverLines(event.subjectId as string, event.weekType) : null);
+                                moveCursorTip(e.clientX, e.clientY);
                               }}
+                              onMouseMove={(e) => moveCursorTip(e.clientX, e.clientY)}
                               onMouseLeave={() => {
                                 setHoveredTimelineEventKey((current) => (current === event.key ? null : current));
-                                setHoveredTimelineSubjectId((current) => (current === event.subjectId ? null : current));
+                                setHoveredTimelineSubjectId((current) => (current === event.hoverKeys[0] ? null : current));
+                                setCursorTipLines(null);
                               }}
                               style={{
                                 top: `${event.topPct}%`,

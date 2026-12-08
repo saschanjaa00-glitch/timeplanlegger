@@ -13,6 +13,7 @@ from .models import ScheduleRequest, ScheduledItem
 from .rules import (
     AB_DIFF_LIMIT_UNITS,
     MAX_LESSONS_PER_TEACHER_DAY,
+    allows_lunch_double,
     class_year_weight,
     is_double_period_pair,
     on_site_cap_minutes,
@@ -193,6 +194,7 @@ def evaluate_schedule(
             "items_without_room",
             "room_double_bookings",
             "sports_hall_misuse",
+            "meeting_room_taken",
             "link_group_mismatch",
         )
     }
@@ -213,6 +215,7 @@ def evaluate_schedule(
             "excluded_slot_lessons",
             "preferred_room_once_missing",
             "preferred_room_always_missing",
+            "split_lesson_missing",
         )
     }
 
@@ -269,15 +272,16 @@ def evaluate_schedule(
             if resolved:
                 avoid[teacher.id].append(resolved)
     for meeting in data.meetings:
-        resolved = slot_span(meeting.timeslot_id)
-        if not resolved:
-            continue
-        for assignment in meeting.teacher_assignments:
-            meeting_presence[assignment.teacher_id].append(resolved)
-            if assignment.mode == "unavailable":
-                unavailable[assignment.teacher_id].append(resolved)
-            else:
-                avoid[assignment.teacher_id].append(resolved)
+        for slot_id in meeting.slot_ids():
+            resolved = slot_span(slot_id)
+            if not resolved:
+                continue
+            for assignment in meeting.teacher_assignments:
+                meeting_presence[assignment.teacher_id].append(resolved)
+                if assignment.mode == "unavailable":
+                    unavailable[assignment.teacher_id].append(resolved)
+                else:
+                    avoid[assignment.teacher_id].append(resolved)
 
     for idx, week, day, span in entries:
         item = items[idx]
@@ -307,14 +311,19 @@ def evaluate_schedule(
             continue
         spw = max(0, int(subject.sessions_per_week or 0))
         required = spw * len(weeks)
+        extra = len(weeks) if subject.split_lesson else 0
         placed = sum(placed_units.get((subject.id, week), 0) for week in weeks)
         if placed < required:
             hard["missing_units"].add(
                 f"{subject.name} [{subject.id}] {','.join(subject.class_ids or [])}: {placed}/{required}",
                 required - placed,
             )
-        elif placed > required:
-            info["excess_units"].add(f"{subject.name} [{subject.id}]: {placed}/{required}", placed - required)
+        elif placed > required + extra:
+            info["excess_units"].add(f"{subject.name} [{subject.id}]: {placed}/{required + extra}", placed - required - extra)
+        if extra and placed < required + extra:
+            soft["split_lesson_missing"].add(
+                f"{subject.name} [{subject.id}]: {placed}/{required + extra}", min(extra, required + extra - placed)
+            )
 
         if alternating:
             signature = {
@@ -324,13 +333,15 @@ def evaluate_schedule(
             only_a = [p for p in signature["A"] if p not in signature["B"]]
             only_b = [p for p in signature["B"] if p not in signature["A"]]
             singles = len(only_a) + len(only_b)
-            if spw % 2 == 0 and not subject.allow_uneven_weeks:
+            weekly_hours = spw + 1 if extra and placed >= required + extra else spw
+            if weekly_hours % 2 == 0 and not subject.allow_uneven_weeks:
                 if singles:
                     hard["mirror_violations"].add(f"{subject.name} [{subject.id}]: {singles} single-week lessons", singles)
             elif singles > 1:
                 hard["odd_pattern_violations"].add(f"{subject.name} [{subject.id}]: {singles} single-week lessons")
 
         prefers_double = prefers_double_lesson(subject)
+        across_lunch = allows_lunch_double(subject)
         for week in weeks:
             per_day: Dict[str, List[int]] = defaultdict(list)
             for day, _span, period in placements.get((subject.id, week), []):
@@ -339,7 +350,7 @@ def evaluate_schedule(
             for day, periods in per_day.items():
                 if len(periods) <= 1:
                     continue
-                if prefers_double and len(periods) == 2 and is_double_period_pair(periods[0], periods[1]):
+                if prefers_double and len(periods) == 2 and is_double_period_pair(periods[0], periods[1], across_lunch):
                     has_double = True
                     continue
                 hard["same_day_violations"].add(f"{subject.name} [{subject.id}] {week} {day}: {len(periods)} lessons")
@@ -470,6 +481,19 @@ def evaluate_schedule(
                         hard["room_double_bookings"].add(
                             f"{room_id}: {label(items[rows[i][0]], week)} <> {label(items[rows[j][0]], week)}"
                         )
+
+        for meeting in data.meetings:
+            if not meeting.room_id or meeting.room_lock != "hard":
+                continue
+            for slot_id in meeting.slot_ids():
+                resolved = slot_span(slot_id)
+                if not resolved:
+                    continue
+                meeting_day, meeting_span = resolved
+                for week in weeks:
+                    for idx, span in room_rows.get((meeting.room_id, week, meeting_day), []):
+                        if _overlaps(span, meeting_span):
+                            hard["meeting_room_taken"].add(f"{meeting.name}: {label(items[idx], week)} in {meeting.room_id}")
 
         for subject in data.subjects:
             preferred = set(subject.preferred_room_ids or [])

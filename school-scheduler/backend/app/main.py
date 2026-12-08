@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 
 from . import progress
@@ -122,3 +123,10 @@ def suggest_teacher_swaps_endpoint(payload: ScheduleRequest) -> TeacherSwapRespo
         return suggest_teacher_swaps(payload)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# Desktop zip: the launcher points this at the built website, so one program serves everything.
+# Mounted last so the API routes above take precedence.
+_static_dir = os.environ.get("TIMEPLAN_STATIC_DIR")
+if _static_dir and Path(_static_dir).is_dir():
+    app.mount("/", StaticFiles(directory=_static_dir, html=True), name="frontend")

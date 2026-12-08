@@ -8,6 +8,11 @@ __pycache__/
 frontend/node_modules/
 frontend/.next/
 frontend/.next-dev/
+frontend/out/
+
+# Desktop zip build output
+build/
+dist/
 
 # OS
 .DS_Store

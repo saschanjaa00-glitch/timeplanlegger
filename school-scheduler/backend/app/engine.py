@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ortools.sat.python import cp_model
@@ -22,6 +22,7 @@ from .models import BlockOccurrence, BlockSubjectEntry, ScheduleRequest, Schedul
 from .rules import (
     AB_DIFF_LIMIT_UNITS,
     MAX_LESSONS_PER_TEACHER_DAY,
+    allows_lunch_double,
     class_year_weight,
     is_double_period_pair,
     on_site_cap_minutes,
@@ -47,11 +48,15 @@ Span = Tuple[int, int]
 
 # Objective weights, highest priority first.
 W_SHORTFALL = 100_000_000  # per missing 45-min unit
+W_SECONDARY_TEACHER = 20_000_000  # per lesson a non-starred teacher cannot join
+W_SPLIT_LESSON = 10_000_000  # per missing 45-min unit of an optional "delingstime"
 W_EXCLUDED_SLOT = 5_000_000  # per lesson in a slot marked "excluded from generation" (e.g. meeting time)
 W_TAIL = 2_000_000  # per 45-min tail lesson
 W_ROOM_ONCE = 300_000  # per subject-week without its once-per-week preferred room
+W_MEETING_ROOM = 250_000  # per meeting slot that gives up its soft-locked room
 W_AVOID = 200_000  # per lesson in a teacher's avoid time
 W_DOUBLE = 60_000  # per subject-week without a wanted double lesson
+W_DOUBLE_LUNCH = 35_000  # reward when the only double is across lunch (periods 2+3)
 W_TEACHER_DAY = 20_000  # per lesson above the daily limit for a teacher
 W_AB_DIFF_PER_MIN = 60  # per minute of A/B load difference for a class
 W_CLASS_GAP = 600  # per free slot inside a class day (x year weight)
@@ -165,6 +170,8 @@ class _Option:
     pattern: str
     is_tail: bool
     is_excluded: bool
+    # Non-starred teacher -> "joins this lesson" literal (None: never free then).
+    soft_attend: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def weeks(self) -> Tuple[str, ...]:
@@ -230,7 +237,10 @@ class _Engine:
         self.option_vars: Dict[int, Any] = {}
         self.option_by_key: Dict[Tuple[str, str, Span, str], _Option] = {}
         self.required: Dict[str, int] = {}
+        # Units of required that are an optional "delingstime" (may be left out).
+        self.optional_units: Dict[str, int] = {}
         self.shortfall: Dict[str, Any] = {}
+        self.optional_shortfall: Dict[str, Any] = {}
         # (option, room-use literal, preferred rooms, week)
         self.room_once_vars: List[Tuple[_Option, Any, List[str], str]] = []
         # (index into fixed_items, room-use literal, preferred rooms)
@@ -391,6 +401,10 @@ class _Engine:
         self.unavailable: Dict[Tuple[str, str], List[Span]] = defaultdict(list)
         self.avoid: Dict[Tuple[str, str], List[Span]] = defaultdict(list)
         self.meeting_presence: Dict[Tuple[str, str], List[Span]] = defaultdict(list)
+        # (meeting name, room id, day, span, soft lock)
+        self.meeting_rooms: List[Tuple[str, str, str, Span, bool]] = []
+        self.meeting_room_keep: Dict[Tuple[int, str], Any] = {}
+        room_ids = {r.id for r in self.data.rooms}
         for teacher in self.data.teachers:
             for ts_id in teacher.unavailable_timeslots or []:
                 resolved = self._slot_span(ts_id)
@@ -401,14 +415,17 @@ class _Engine:
                 if resolved:
                     self.avoid[(teacher.id, resolved[0])].append(resolved[1])
         for meeting in self.data.meetings:
-            resolved = self._slot_span(meeting.timeslot_id)
-            if not resolved:
-                continue
-            day, span = resolved
-            for assignment in meeting.teacher_assignments:
-                self.meeting_presence[(assignment.teacher_id, day)].append(span)
-                target = self.unavailable if assignment.mode == "unavailable" else self.avoid
-                target[(assignment.teacher_id, day)].append(span)
+            for slot_id in meeting.slot_ids():
+                resolved = self._slot_span(slot_id)
+                if not resolved:
+                    continue
+                day, span = resolved
+                if meeting.room_id in room_ids:
+                    self.meeting_rooms.append((meeting.name, meeting.room_id, day, span, meeting.room_lock == "soft"))
+                for assignment in meeting.teacher_assignments:
+                    self.meeting_presence[(assignment.teacher_id, day)].append(span)
+                    target = self.unavailable if assignment.mode == "unavailable" else self.avoid
+                    target[(assignment.teacher_id, day)].append(span)
 
     def _class_free(self, class_ids: List[str], week: str, day: str, span: Span) -> bool:
         return not any(_overlaps(span, s) for c in class_ids for s in self.fixed_class.get((c, week, day), []))
@@ -422,6 +439,19 @@ class _Engine:
         return True
 
     # ── Options (placement variables) ──────────────────────────────────────
+    @staticmethod
+    def _hard_teacher_ids(subject: Subject) -> List[str]:
+        """Teachers that must be free: only the starred one when a subject has several."""
+        teacher_ids = _subject_teacher_ids(subject)
+        primary = subject.primary_teacher_id
+        if primary and primary in teacher_ids and len(teacher_ids) > 1:
+            return [primary]
+        return teacher_ids
+
+    def _soft_teacher_ids(self, subject: Subject) -> List[str]:
+        hard = set(self._hard_teacher_ids(subject))
+        return [t for t in _subject_teacher_ids(subject) if t not in hard]
+
     def _candidates(self, subject: Subject) -> Dict[Tuple[str, Span, str], Tuple[bool, bool]]:
         """Return {(ts_id, span, pattern): (is_tail, is_excluded)} for one subject."""
         allowed = _compute_allowed_timeslots(subject, self.all_ts_ids, self.block_to_timeslots, self.timeslots_by_id)
@@ -430,8 +460,12 @@ class _Engine:
             subject, self.alternating, {b.id: b for b in self.data.blocks}, defaultdict(set)
         )
         class_ids = list(subject.class_ids or [])
-        teacher_ids = _subject_teacher_ids(subject)
-        single_allowed = self.alternating and (self.required[subject.id] % 4 != 0 or subject.allow_uneven_weeks)
+        teacher_ids = self._hard_teacher_ids(subject)
+        single_allowed = self.alternating and (
+            self.required[subject.id] % 4 != 0
+            or (self.required[subject.id] - self.optional_units.get(subject.id, 0)) % 4 != 0
+            or subject.allow_uneven_weeks
+        )
 
         def free(pattern: str, day: str, span: Span) -> bool:
             return all(
@@ -469,7 +503,9 @@ class _Engine:
             remaining = total - self.fixed_units.get(subject.id, 0)
             if remaining < 0:
                 self.warnings.append(f"{subject.name}: faste timer gir mer enn {subject.sessions_per_week}x45 per uke.")
-            self.required[subject.id] = max(0, remaining)
+            extra = len(self.weeks) if subject.split_lesson else 0
+            self.required[subject.id] = max(0, remaining + extra)
+            self.optional_units[subject.id] = min(extra, self.required[subject.id])
 
         candidates: Dict[str, Dict[Tuple[str, Span, str], Tuple[bool, bool]]] = {}
         for subject_id, required in self.required.items():
@@ -552,12 +588,18 @@ class _Engine:
             if required <= 0:
                 continue
             subject = self.subjects_by_id[subject_id]
-            shortfall = self.model.new_int_var(0, required, f"short_{subject_id}")
+            optional = self.optional_units.get(subject_id, 0)
+            shortfall = self.model.new_int_var(0, required - optional, f"short_{subject_id}")
             self.shortfall[subject_id] = shortfall
+            short_vars = [shortfall]
+            if optional:
+                optional_short = self.model.new_int_var(0, optional, f"short_extra_{subject_id}")
+                self.optional_shortfall[subject_id] = optional_short
+                short_vars.append(optional_short)
             self.model.add(
                 cp_model.LinearExpr.weighted_sum(
-                    [o.var for o in options] + [shortfall],
-                    [o.units_per_week * len(o.weeks) for o in options] + [1],
+                    [o.var for o in options] + short_vars,
+                    [o.units_per_week * len(o.weeks) for o in options] + [1] * len(short_vars),
                 )
                 == required
             )
@@ -572,8 +614,14 @@ class _Engine:
             singles = [o.var for o in options if o.is_single]
             if singles:
                 self.model.add(cp_model.LinearExpr.sum(singles) <= 1)
+                # Without its delingstime, an even subject must be the same in both weeks.
+                if optional and (required - optional) % 4 == 0 and not subject.allow_uneven_weeks:
+                    extra_missing = self.model.new_bool_var(f"extra_missing_{subject_id}")
+                    self.model.add(self.optional_shortfall[subject_id] <= optional * extra_missing)
+                    self.model.add(cp_model.LinearExpr.sum(singles) == 0).only_enforce_if(extra_missing)
 
             wants_double = prefers_double_lesson(subject)
+            across_lunch = allows_lunch_double(subject)
             for week in self.weeks:
                 by_day: Dict[str, List[_Option]] = defaultdict(list)
                 for option in options:
@@ -587,11 +635,13 @@ class _Engine:
                         continue
                     self.model.add(cp_model.LinearExpr.sum(day_vars) <= max(0, 2 - len(fixed_periods)))
                     for option in day_options:
-                        if any(not is_double_period_pair(p, option.period) for p in fixed_periods):
+                        if any(not is_double_period_pair(p, option.period, across_lunch) for p in fixed_periods):
                             self.model.add(option.var == 0)
                     for i, first in enumerate(day_options):
                         for second in day_options[i + 1:]:
-                            if first.ts_id != second.ts_id and not is_double_period_pair(first.period, second.period):
+                            if first.ts_id != second.ts_id and not is_double_period_pair(
+                                first.period, second.period, across_lunch
+                            ):
                                 self.model.add(first.var + second.var <= 1)
 
     def _options_for(self, subject_ids: Set[str], week: str, day: str) -> List[_Option]:
@@ -602,6 +652,36 @@ class _Engine:
 
     def _days(self) -> List[str]:
         return sorted({(t.day or "").lower() for t in self.data.timeslots})
+
+    def _add_secondary_teachers(self) -> None:
+        """A non-starred teacher joins a lesson only when free; leaving them out is allowed but costly."""
+        attend_vars: Dict[Tuple[int, str], Any] = {}
+        for option in self.options:
+            subject = self.subjects_by_id[option.subject_id]
+            for teacher_id in self._soft_teacher_ids(subject):
+                lessons = len(option.weeks)
+                self.stage_a_terms.append((option.var, W_SECONDARY_TEACHER * lessons))
+                if not all(self._teacher_free([teacher_id], week, option.day, option.span) for week in option.weeks):
+                    option.soft_attend[teacher_id] = None
+                    continue
+                # Linked subjects share one lesson variable, so they share the teacher's literal too.
+                key = (option.var.index, teacher_id)
+                if key not in attend_vars:
+                    attend = self.model.new_bool_var(f"with_{teacher_id}_{option.var.index}")
+                    self.model.add(attend <= option.var)
+                    attend_vars[key] = attend
+                option.soft_attend[teacher_id] = attend_vars[key]
+                self.stage_a_terms.append((attend_vars[key], -W_SECONDARY_TEACHER * lessons))
+
+    def _teacher_rows(self, teacher_id: str, week: str, day: str) -> List[Tuple[Any, Span]]:
+        """Lessons that occupy this teacher; as a non-starred teacher only when they join."""
+        rows: List[Tuple[Any, Span]] = []
+        for option in self._options_for(self.subjects_by_teacher.get(teacher_id, set()), week, day):
+            if teacher_id not in option.soft_attend:
+                rows.append((option.var, option.span))
+            elif option.soft_attend[teacher_id] is not None:
+                rows.append((option.soft_attend[teacher_id], option.span))
+        return self._dedupe(rows)
 
     def _add_clash_rules(self) -> None:
         subjects_by_class: Dict[str, Set[str]] = defaultdict(set)
@@ -620,20 +700,19 @@ class _Engine:
                 for subject_ids in subjects_by_class.values():
                     rows = self._dedupe([(o.var, o.span) for o in self._options_for(subject_ids, week, day)])
                     self._add_cells(rows, [], 1)
-                for subject_ids in subjects_by_teacher.values():
-                    rows = self._dedupe([(o.var, o.span) for o in self._options_for(subject_ids, week, day)])
-                    self._add_cells(rows, [], 1)
+                for teacher_id in subjects_by_teacher:
+                    self._add_cells(self._teacher_rows(teacher_id, week, day), [], 1)
 
     def _add_teacher_time_rules(self) -> None:
         """Hard cap on time on site per week, plus soft goals for day load and compactness."""
-        for teacher_id, subject_ids in self.subjects_by_teacher.items():
+        for teacher_id in self.subjects_by_teacher:
             teacher = self.teachers_by_id.get(teacher_id)
             for week in self.weeks:
                 span_vars: List[Any] = []
                 constant = 0
                 fixed_total = 0
                 for day in self._days():
-                    rows = self._dedupe([(o.var, o.span) for o in self._options_for(subject_ids, week, day)])
+                    rows = self._teacher_rows(teacher_id, week, day)
                     fixed = list(self.fixed_teacher.get((teacher_id, week, day), []))
                     fixed += self.meeting_presence.get((teacher_id, day), [])
                     if fixed:
@@ -695,6 +774,21 @@ class _Engine:
         all_halls = frozenset(h.id for h in self.data.sports_halls)
         hall_sets = set(sports_only.values()) | ({all_halls} if all_halls else set())
         regular_rooms = len(self.data.rooms)
+
+        # Meeting rooms: hard locks take the room; soft locks keep it unless lessons need it.
+        meeting_fixed: Dict[Tuple[str, str], List[Tuple[str, Span]]] = defaultdict(list)
+        meeting_rows: Dict[Tuple[str, str], List[Tuple[str, Any, Span]]] = defaultdict(list)
+        for index, (_name, room_id, day, span, soft) in enumerate(self.meeting_rooms):
+            for week in self.weeks:
+                if not soft:
+                    meeting_fixed[(week, day)].append((room_id, span))
+                    continue
+                keep = self.model.new_bool_var(f"meeting_room_{index}_{week}")
+                self.meeting_room_keep[(index, week)] = keep
+                meeting_rows[(week, day)].append((room_id, keep, span))
+                self.soft_terms.append((keep, -W_MEETING_ROOM))
+                self.soft_constant += W_MEETING_ROOM
+
         for week in self.weeks:
             for day in self._days():
                 day_options = [o for o in self.options if week in o.weeks and o.day == day]
@@ -705,7 +799,10 @@ class _Engine:
                     self._add_cells(rows, [s for sid, s in fixed if sid in members], len(hall_set))
                 if regular_rooms:
                     rows = [(o.var, o.span) for o in day_options if o.subject_id not in sports_only]
-                    self._add_cells(rows, [s for sid, s in fixed if sid not in sports_only], regular_rooms)
+                    rows += [(keep, span) for _room, keep, span in meeting_rows.get((week, day), [])]
+                    fixed_spans = [s for sid, s in fixed if sid not in sports_only]
+                    fixed_spans += [span for _room, span in meeting_fixed.get((week, day), [])]
+                    self._add_cells(rows, fixed_spans, regular_rooms)
 
         # Once-per-week preferred rooms: pick one lesson per week that gets the room.
         room_ids = {r.id for r in self.data.rooms}
@@ -751,7 +848,9 @@ class _Engine:
             for week in self.weeks:
                 for day in self._days():
                     rows = [(use, span) for d, span, use, w in users if w == week and d == day]
+                    rows += [(keep, span) for room, keep, span in meeting_rows.get((week, day), []) if room in room_set]
                     fixed = [s for w, d, s in always_fixed.get(room_set, []) if w == week and d == day]
+                    fixed += [span for room, span in meeting_fixed.get((week, day), []) if room in room_set]
                     self._add_cells(rows, fixed, len(room_set))
 
     def _add_ab_rules(self) -> None:
@@ -804,20 +903,25 @@ class _Engine:
                 self.stage_a_terms.append((option.var, W_EXCLUDED_SLOT * lessons))
         for subject_id, shortfall in self.shortfall.items():
             self.stage_a_terms.append((shortfall, W_SHORTFALL))
+        for subject_id, optional_short in self.optional_shortfall.items():
+            self.stage_a_terms.append((optional_short, W_SPLIT_LESSON))
 
         avoid_seen: Set[Tuple[str, int]] = set()
         for option in self.options:
             subject = self.subjects_by_id[option.subject_id]
             for teacher_id in _subject_teacher_ids(subject):
-                if (teacher_id, option.var.index) in avoid_seen:
+                var = option.soft_attend[teacher_id] if teacher_id in option.soft_attend else option.var
+                if var is None or (teacher_id, var.index) in avoid_seen:
                     continue
                 if any(_overlaps(option.span, s) for s in self.avoid.get((teacher_id, option.day), [])):
-                    avoid_seen.add((teacher_id, option.var.index))
-                    self.soft_terms.append((option.var, W_AVOID * len(option.weeks)))
+                    avoid_seen.add((teacher_id, var.index))
+                    self.soft_terms.append((var, W_AVOID * len(option.weeks)))
 
         for subject_id, options in self.options_by_subject.items():
-            if not wants_double_lesson(self.subjects_by_id[subject_id]):
+            subject = self.subjects_by_id[subject_id]
+            if not wants_double_lesson(subject):
                 continue
+            across_lunch = allows_lunch_double(subject)
             for week in self.weeks:
                 at_slot: Dict[str, List[Any]] = defaultdict(list)
                 period_day: Dict[str, Tuple[str, int]] = {}
@@ -826,22 +930,34 @@ class _Engine:
                         at_slot[option.ts_id].append(option.var)
                         period_day[option.ts_id] = (option.day, option.period)
                 pair_vars = []
+                good_pair_vars = []
                 slot_ids = sorted(at_slot)
                 for i, first in enumerate(slot_ids):
                     for second in slot_ids[i + 1:]:
                         (day_a, period_a), (day_b, period_b) = period_day[first], period_day[second]
-                        if day_a != day_b or not is_double_period_pair(period_a, period_b):
+                        if day_a != day_b or not is_double_period_pair(period_a, period_b, across_lunch):
                             continue
                         pair = self.model.new_bool_var(f"double_{subject_id}_{week}_{first}_{second}")
                         self.model.add(pair <= cp_model.LinearExpr.sum(at_slot[first]))
                         self.model.add(pair <= cp_model.LinearExpr.sum(at_slot[second]))
                         pair_vars.append(pair)
+                        if is_double_period_pair(period_a, period_b):
+                            good_pair_vars.append(pair)
                 if not pair_vars:
                     continue
                 has_double = self.model.new_bool_var(f"has_double_{subject_id}_{week}")
                 self.model.add(has_double <= cp_model.LinearExpr.sum(pair_vars))
-                self.soft_terms.append((has_double, -W_DOUBLE))
                 self.soft_constant += W_DOUBLE
+                if len(good_pair_vars) == len(pair_vars):
+                    self.soft_terms.append((has_double, -W_DOUBLE))
+                    continue
+                # A double across lunch earns less than one in periods 1+2 or 3+4.
+                self.soft_terms.append((has_double, -W_DOUBLE_LUNCH))
+                if good_pair_vars:
+                    has_good = self.model.new_bool_var(f"has_good_double_{subject_id}_{week}")
+                    self.model.add(has_good <= cp_model.LinearExpr.sum(good_pair_vars))
+                    self.model.add(has_good <= has_double)
+                    self.soft_terms.append((has_good, -(W_DOUBLE - W_DOUBLE_LUNCH)))
 
         self._add_class_gaps()
 
@@ -908,6 +1024,7 @@ class _Engine:
     # ── Solving ────────────────────────────────────────────────────────────
     def build(self) -> None:
         self._build_options()
+        self._add_secondary_teachers()
         self._add_subject_rules()
         self._add_clash_rules()
         self._add_teacher_time_rules()
@@ -949,17 +1066,6 @@ class _Engine:
             hint[use.index] = int(room in preferred)
         return hint
 
-    def _hint_shortfall(self, hint: Dict[int, int]) -> int:
-        total = 0
-        for subject_id, required in self.required.items():
-            placed = sum(
-                o.units_per_week * len(o.weeks)
-                for o in self.options_by_subject.get(subject_id, [])
-                if hint.get(o.var.index) == 1
-            )
-            total += max(0, required - placed)
-        return total
-
     def _complete_hint(self, decisions: Dict[int, int], workers: int) -> Optional[List[int]]:
         """Values for every model variable given the placement decisions (None if they break a rule)."""
         model = self.model.clone()
@@ -986,14 +1092,14 @@ class _Engine:
             list(self.option_vars.values())
             + [use for _, use, _, _ in self.room_once_vars]
             + [use for _, use, _ in self.fixed_room_vars]
+            + [v for o in self.options for v in o.soft_attend.values() if v is not None]
+            + list(self.meeting_room_keep.values())
         )
 
         # CP-SAT only reliably starts from a hint that covers every variable.
         warm: Optional[List[int]] = None
-        warm_shortfall = 0
         if self.data.warm_start_schedule:
             decisions = self._hint_from_schedule(self.data.warm_start_schedule)
-            warm_shortfall = self._hint_shortfall(decisions)
             warm = self._complete_hint(decisions, workers)
             stats["warm_start"] = "used" if warm is not None else "rejected (breaks a rule with current data)"
 
@@ -1037,11 +1143,16 @@ class _Engine:
         if remaining >= 2.0:
             if self.shortfall:
                 self.model.add(cp_model.LinearExpr.sum(list(self.shortfall.values())) <= shortfall_a)
-            # Continue from the previous result when it is as complete as stage A found.
+            # Continue from the previous result unless stage A found something better
+            # (e.g. a delingstime that fits after a teacher swap).
             hint_b = solution
-            if warm is not None and warm_shortfall <= shortfall_a:
-                hint_b = warm
-                stats["continued_from_warm_start"] = True
+            if warm is not None:
+                def stage_a_cost(vector: List[int]) -> int:
+                    return sum(vector[t.index] * w for t, w in self.stage_a_terms)
+
+                if stage_a_cost(warm) <= stage_a_cost(solution):
+                    hint_b = warm
+                    stats["continued_from_warm_start"] = True
             status_b, solution_b = run("B", self.stage_a_terms + self.soft_terms, remaining, hint_b)
             if solution_b is not None:
                 solution = solution_b
@@ -1064,6 +1175,7 @@ class _Engine:
         chosen = [o for o in self.options if solver.value(o.var)]
         return {
             "missing": {sid: int(solver.value(v)) for sid, v in self.shortfall.items() if solver.value(v)},
+            "missing_extra": {sid: int(solver.value(v)) for sid, v in self.optional_shortfall.items() if solver.value(v)},
             "tail_lessons": sum(len(o.weeks) for o in chosen if o.is_tail),
             "excluded_slot_lessons": sum(len(o.weeks) for o in chosen if o.is_excluded),
             "optimal": status == cp_model.OPTIMAL,
@@ -1080,6 +1192,12 @@ class _Engine:
             if room:
                 taken[(week, day)].append((span, room))
             return room
+
+        for index, (_name, room_id, day, span, soft) in enumerate(self.meeting_rooms):
+            for week in self.weeks:
+                keep = self.meeting_room_keep.get((index, week))
+                if not soft or values.get(keep.index) == 1:
+                    taken[(week, day)].append((span, room_id))
 
         fixed_rooms: Dict[int, str] = {}
         for index, use, rooms in self.fixed_room_vars:
@@ -1105,7 +1223,8 @@ class _Engine:
             if values.get(option.var.index) != 1:
                 continue
             subject = self.subjects_by_id[option.subject_id]
-            teacher_ids = _subject_teacher_ids(subject)
+            joined = [t for t, v in option.soft_attend.items() if v is not None and values.get(v.index) == 1]
+            teacher_ids = self._hard_teacher_ids(subject) + joined
             ts = self.timeslots_by_id[option.ts_id]
             for week in option.weeks:
                 items.append(
@@ -1144,7 +1263,7 @@ class _Engine:
 
         for class_obj in self.data.classes:
             need = sum(
-                self.required.get(s.id, 0)
+                self.required.get(s.id, 0) - self.optional_units.get(s.id, 0)
                 for s in self.data.subjects
                 if class_obj.id in (s.class_ids or []) and s.id not in self.block_ids
             )
@@ -1161,14 +1280,14 @@ class _Engine:
             counted_groups: Set[str] = set()
             need = 0
             for subject in self.data.subjects:
-                if subject.id in self.block_ids or teacher.id not in _subject_teacher_ids(subject):
+                if subject.id in self.block_ids or teacher.id not in self._hard_teacher_ids(subject):
                     continue
                 group = self.link_group_of.get(subject.id)
                 if group:
                     if group in counted_groups:
                         continue
                     counted_groups.add(group)
-                need += self.required.get(subject.id, 0)
+                need += self.required.get(subject.id, 0) - self.optional_units.get(subject.id, 0)
             if need <= 0:
                 continue
             free = free_units([], [teacher.id])
@@ -1182,7 +1301,7 @@ class _Engine:
     def explain_missing(self, subject_id: str, schedule: List[ScheduledItem]) -> Dict[str, Any]:
         subject = self.subjects_by_id[subject_id]
         class_ids = list(subject.class_ids or [])
-        teacher_ids = _subject_teacher_ids(subject)
+        teacher_ids = self._hard_teacher_ids(subject)
         busy_class: Dict[Tuple[str, str, str], List[Tuple[Span, str]]] = defaultdict(list)
         busy_teacher: Dict[Tuple[str, str, str], List[Tuple[Span, str]]] = defaultdict(list)
         subject_days: Set[Tuple[str, str]] = set()
@@ -1271,6 +1390,11 @@ def generate_schedule_v2(data: ScheduleRequest) -> ScheduleResponse:
         data,
         engine.subjects_by_id,
         {c.id: c.base_room_id for c in data.classes if c.base_room_id},
+        blocked_rooms=[
+            (None if week == "base" else week, day, span, room_id, soft)
+            for _name, room_id, day, span, soft in engine.meeting_rooms
+            for week in engine.weeks
+        ],
     )
 
     report = evaluate_schedule(data, schedule)
@@ -1337,6 +1461,7 @@ def generate_schedule_v2(data: ScheduleRequest) -> ScheduleResponse:
         "required_units_non_block": float(required_total),
         "placed_units_non_block": float(required_total - missing_units),
         "selected_shortage_units": float(missing_units),
+        "split_lesson_missing_units": float(report["soft"]["split_lesson_missing"]["count"]),
         "hard_violations": float(report["summary"]["hard_violations"]),
     }
     _solver_log(f"[V2] finished in {wall:.1f}s status={status} missing={missing_units} hard={report['summary']['hard_violations']}")
@@ -1353,7 +1478,11 @@ def generate_schedule_v2(data: ScheduleRequest) -> ScheduleResponse:
             "solver": stats,
             "evaluation": report["summary"],
         },
-        cautions=engine.warnings + _teacher_day_cautions(engine, schedule),
+        cautions=engine.warnings
+        + _teacher_day_cautions(engine, schedule)
+        + _secondary_teacher_cautions(engine, values, schedule)
+        + _meeting_room_cautions(engine, schedule)
+        + _split_lesson_cautions(engine, schedule),
     )
 
 
@@ -1366,6 +1495,91 @@ DAY_NAMES_NO = {
     "saturday": "lørdag",
     "sunday": "søndag",
 }
+
+
+def _split_lesson_cautions(engine: _Engine, schedule: List[ScheduledItem]) -> List[str]:
+    """Subjects whose optional "delingstime" did not fit (regular hours all placed)."""
+    placed: Dict[str, int] = defaultdict(int)
+    for item in schedule:
+        placed[item.subject_id] += _units(item_span(item, engine.timeslots_by_id)) * len(item_weeks(item, engine.alternating))
+    weeks = len(engine.weeks)
+    cautions: List[str] = []
+    for subject in engine.data.subjects:
+        if not subject.split_lesson or subject.id in engine.block_ids:
+            continue
+        base = max(0, int(subject.sessions_per_week or 0))
+        units = placed.get(subject.id, 0)
+        if units >= (base + 1) * weeks or units < base * weeks:
+            continue
+        per_week = f"{units / weeks:.1f}".rstrip("0").rstrip(".").replace(".", ",")
+        classes = ", ".join(engine.class_names.get(c, c) for c in subject.class_ids or [])
+        cautions.append(
+            f"{subject.name} ({classes}): delingstimen fikk ikke plass – {per_week} av {base + 1} timer per uke."
+        )
+    return cautions
+
+
+def _meeting_room_cautions(engine: _Engine, schedule: List[ScheduledItem]) -> List[str]:
+    """Meetings whose room ended up used by a lesson."""
+    room_names = {r.id: r.name for r in engine.data.rooms}
+    cautions: List[str] = []
+    for name, room_id, day, span, soft in engine.meeting_rooms:
+        users: Set[str] = set()
+        weeks: Set[str] = set()
+        for item in schedule:
+            if item.room_id != room_id or item.day.lower() != day:
+                continue
+            if not _overlaps(item_span(item, engine.timeslots_by_id), span):
+                continue
+            classes = ", ".join(engine.class_names.get(c, c) for c in item.class_ids)
+            users.add(f"{item.subject_name} ({classes})" if classes else item.subject_name)
+            weeks.update(w for w in item_weeks(item, engine.alternating) if w != "base")
+        if not users:
+            continue
+        week_label = f" (uke {' og '.join(sorted(weeks))})" if weeks else ""
+        consequence = "møtet trenger et annet rom" if soft else "rommet var låst"
+        cautions.append(
+            f"Møte «{name}» {DAY_NAMES_NO.get(day, day)} {_minutes_to_hhmm(span[0])}{week_label}: "
+            f"rom {room_names.get(room_id, room_id)} brukes av {', '.join(sorted(users))} – {consequence}."
+        )
+    return cautions
+
+
+def _secondary_teacher_cautions(engine: _Engine, values: Dict[int, int], schedule: List[ScheduledItem]) -> List[str]:
+    """One line per placed lesson that a non-starred teacher could not join, with the reason."""
+    busy: Dict[Tuple[str, str, str], List[Tuple[Span, str]]] = defaultdict(list)
+    for item in schedule:
+        span = item_span(item, engine.timeslots_by_id)
+        classes = ", ".join(engine.class_names.get(c, c) for c in item.class_ids)
+        label = f"{item.subject_name} ({classes})" if classes else item.subject_name
+        for week in item_weeks(item, engine.alternating):
+            for teacher_id in item.teacher_ids or []:
+                busy[(teacher_id, week, item.day.lower())].append((span, label))
+
+    cautions: List[str] = []
+    for option in engine.options:
+        if values.get(option.var.index) != 1:
+            continue
+        subject = engine.subjects_by_id[option.subject_id]
+        classes = ", ".join(engine.class_names.get(c, c) for c in subject.class_ids or [])
+        for teacher_id, attend in option.soft_attend.items():
+            if attend is not None and values.get(attend.index) == 1:
+                continue
+            teacher = engine.teachers_by_id.get(teacher_id)
+            name = teacher.name if teacher else teacher_id
+            clashes = sorted({
+                label
+                for week in option.weeks
+                for span, label in busy.get((teacher_id, week, option.day), [])
+                if _overlaps(span, option.span)
+            })
+            reason = f"har {', '.join(clashes)}" if clashes else "er utilgjengelig eller i møte"
+            week_label = "" if option.weeks == ("base",) else f" (uke {' og '.join(option.weeks)})"
+            cautions.append(
+                f"{subject.name} ({classes}) {DAY_NAMES_NO.get(option.day, option.day)} "
+                f"{_minutes_to_hhmm(option.span[0])}{week_label}: {name} er ikke med – {reason}."
+            )
+    return cautions
 
 
 def _teacher_day_cautions(engine: _Engine, schedule: List[ScheduledItem]) -> List[str]:

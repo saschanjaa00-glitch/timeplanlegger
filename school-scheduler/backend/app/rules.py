@@ -10,6 +10,8 @@ MAX_WEEKLY_ON_SITE_MINUTES_100 = 29 * 60
 AB_DIFF_LIMIT_UNITS = 4
 MAX_LESSONS_PER_TEACHER_DAY = 3
 DOUBLE_PERIOD_PAIRS = (frozenset({1, 2}), frozenset({3, 4}))
+# Periods 2+3 have lunch in between; allowed for Norsk vg3 doubles, but worth less.
+LUNCH_DOUBLE_PAIR = frozenset({2, 3})
 
 
 def _normalized_name(value: Optional[str]) -> str:
@@ -35,8 +37,13 @@ def wants_double_lesson(subject: Any) -> bool:
     return prefers_double_lesson(subject) and int(getattr(subject, "sessions_per_week", 0) or 0) >= 4
 
 
-def is_double_period_pair(period_a: int, period_b: int) -> bool:
-    return frozenset({period_a, period_b}) in DOUBLE_PERIOD_PAIRS
+def allows_lunch_double(subject: Any) -> bool:
+    return prefers_double_lesson(subject) and is_norsk_vg3_name(getattr(subject, "name", ""))
+
+
+def is_double_period_pair(period_a: int, period_b: int, across_lunch: bool = False) -> bool:
+    pair = frozenset({period_a, period_b})
+    return pair in DOUBLE_PERIOD_PAIRS or (across_lunch and pair == LUNCH_DOUBLE_PAIR)
 
 
 def workload_percent(teacher: Any) -> int:
